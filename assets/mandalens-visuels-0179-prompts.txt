@@ -1,0 +1,9 @@
+ImageGen intégré — visuels MandaLens 0.17.9
+
+assets/mandalens-roue-dentee.png
+
+Use case logo-brand. A single Settings application icon for MandaLens, to match detailed miniature steel-blue photoreal app icons. Design an unmistakable, head-on 8-tooth precision cog with a chunky brushed titanium silver shell, beveled machined edges, deep midnight-navy interior, and a simple single small cyan optical ring at the center. Strong clean silhouette at 23 pixels, high-contrast teeth and subdued reflections, restrained crisp cyan lighting. The gear fills 82% of a square true transparent canvas. Center aligned. One single object, no words, no letters, no shadows outside gear, no external ring, no tile, no background. Production game-quality rendered application icon.
+
+assets/mandalens-accueil-clair.jpg
+
+Use case stylized-concept. Generate a light desktop wallpaper for MandaLens, a modern document camera app. Wide landscape 16:9, luminous white porcelain and frost-blue optical design, restrained high-key abstract 3D photograph of an optical instrument: close-up oversized translucent glass arcs and finely machined satin-silver optical ring details around far outer corners, rising off a warm white studio surface. Keep the center 70% an uncluttered continuous pearl-white field with extremely subtle pale-blue illumination around edges; this center will hold the logo and dark foreground text. Bright and clean like a contemporary scientific instrument with crisp blue highlights; daylight white balance. Design subtle enough to disappear behind UI. No dark sections, no corridor, no room interior, no photography equipment objects in center, no text or interface, avoid vignette and any dark or strong contrasts. 16:9 landscape.

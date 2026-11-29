@@ -49,6 +49,7 @@ pub enum Icon {
     FrozenUpscale,
     FrozenGrayscale,
     FrozenReset,
+    Gear,
 }
 
 fn mark() -> &'static Option<RgbaImage> {
@@ -131,6 +132,11 @@ fn texture(ui: &Ui, icon: Icon) -> Option<TextureHandle> {
                 include_bytes!("../assets/mandalens-telephone-bleu.png")
             };
             image::load_from_memory(bytes).ok()?.into_rgba8()
+        }
+        Icon::Gear => {
+            image::load_from_memory(include_bytes!("../assets/mandalens-roue-dentee.png"))
+                .ok()?
+                .into_rgba8()
         }
         Icon::FrozenPolish
         | Icon::FrozenPaper
@@ -305,29 +311,17 @@ pub fn chevron(ui: &mut Ui, angle: f32, label: &str) -> egui::Response {
 }
 
 pub fn gear(ui: &mut Ui) -> egui::Response {
+    let gear = texture(ui, Icon::Gear);
+    let button = match gear.as_ref() {
+        Some(texture) => egui::Button::image(icon_image(texture, 24.0)),
+        None => egui::Button::new("Paramètres"),
+    };
     let response = ui.add(
-        egui::Button::new("")
+        button
             .min_size(egui::vec2(29.0, 29.0))
             .stroke(egui::Stroke::NONE)
             .corner_radius(9),
     );
-    let center = response.rect.center();
-    let mut points = Vec::with_capacity(33);
-    for tooth in 0..8 {
-        let angle = tooth as f32 * std::f32::consts::TAU / 8.0;
-        for (offset, radius) in [(-0.35, 6.3), (-0.19, 8.3), (0.19, 8.3), (0.35, 6.3)] {
-            points.push(center + egui::Vec2::angled(angle + offset) * radius);
-        }
-    }
-    points.push(points[0]);
-    let color = if response.hovered() {
-        ACCENT
-    } else {
-        ui.visuals().text_color()
-    };
-    let stroke = egui::Stroke::new(1.3_f32, color);
-    ui.painter().add(egui::Shape::line(points, stroke));
-    ui.painter().circle_stroke(center, 2.6, stroke);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Paramètres"));
     response.on_hover_text("Paramètres")
@@ -449,6 +443,33 @@ pub fn mode_card(
 }
 
 pub fn wordmark(ui: &mut Ui, width: f32) {
+    if !ui.visuals().dark_mode {
+        if let Some(mark) = asset_texture(
+            ui,
+            egui::Id::new("marque-accueil-clair"),
+            include_bytes!("../assets/mandalens-marque-sombre.png"),
+        ) {
+            ui.add(icon_image(&mark, (width * 0.45).min(128.0)));
+        }
+        ui.add_space(4.0);
+        let mut title = egui::text::LayoutJob::default();
+        for (text, color) in [
+            ("Manda", ui.visuals().strong_text_color()),
+            ("Lens", ui.visuals().selection.stroke.color),
+        ] {
+            title.append(
+                text,
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional((width * 0.17).min(42.0)),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        ui.label(title);
+        return;
+    }
     let id = egui::Id::new("logo-mandalens-original");
     if let Some(logo) = asset_texture(
         ui,

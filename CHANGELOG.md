@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## 0.17.9
+
+- Les icônes se décalent pendant le glissement. Le curseur prend la forme d’une main et l’éditeur défile à l’approche de ses bords.
+- Le menu Système regroupe les réglages dans des cartes illustrées. La roue dentée adopte un visuel en titane et cyan.
+- Le thème clair utilise un fond dédié et un accueil au texte bleu nuit. Les fonds sombres restent identiques.
+
 ## 0.17.8
 
 - Une roue dentée à gauche du chevron ouvre la fenêtre Paramètres.

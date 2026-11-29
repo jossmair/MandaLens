@@ -3598,7 +3598,7 @@ impl App {
                             "MandaLens A.I.",
                         ),
                         (SettingsPage::Panel(Pane::Ocr), Icon::TextWord, "OCR"),
-                        (SettingsPage::System, Icon::Engine, "Système"),
+                        (SettingsPage::System, Icon::Gear, "Système"),
                     ] {
                         if icons::settings_tab(ui, icon, label, self.settings_page == page)
                             .clicked()
@@ -3632,30 +3632,72 @@ impl App {
     }
 
     fn system_settings(&mut self, ctx: &Context, ui: &mut egui::Ui) {
-        if ui.checkbox(&mut self.cfg.light, "Thème clair").changed() {
-            theme(ctx, self.cfg.light);
+        system_card(ui, Icon::ImageSettings, "Apparence", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (light, label) in [(false, "Sombre"), (true, "Clair")] {
+                    if appearance_choice(ui, light, self.cfg.light == light, label).clicked()
+                        && self.cfg.light != light
+                    {
+                        self.cfg.light = light;
+                        theme(ctx, light);
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        });
+        if ui.available_width() >= 650.0 {
+            ui.columns(2, |columns| {
+                system_card(&mut columns[0], Icon::Gear, "Traitement", |ui| {
+                    ui.set_min_height(184.0);
+                    self.processing_settings(ui)
+                });
+                system_card(&mut columns[1], Icon::Screen, "Projection", |ui| {
+                    ui.set_min_height(184.0);
+                    self.projection_settings(ctx, ui)
+                });
+            });
+        } else {
+            system_card(ui, Icon::Gear, "Traitement", |ui| {
+                self.processing_settings(ui)
+            });
+            system_card(ui, Icon::Screen, "Projection", |ui| {
+                self.projection_settings(ctx, ui)
+            });
         }
-        ui.separator();
-        ui.heading("Traitement");
-        choices(
-            ui,
-            "moteur",
-            &mut self.cfg.engine,
-            [
+        system_card(ui, Icon::Document, "Diagnostic", |ui| {
+            ui.collapsing("Acquisition et détails techniques", |ui| {
+                self.capture_diagnostics(ctx, ui)
+            });
+        });
+    }
+
+    fn processing_settings(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (engine, label) in [
                 (Engine::Automatique, "Automatique"),
                 (Engine::Gpu, "GPU"),
                 (Engine::Cpu, "CPU"),
-            ],
-        );
-        ui.label(&self.adapter);
+            ] {
+                ui.selectable_value(&mut self.cfg.engine, engine, label);
+            }
+        });
+        ui.horizontal(|ui| {
+            icons::emblem_sized(ui, Icon::Gear, 20.0);
+            ui.label(&self.adapter);
+        });
         if let Some(frame) = &self.output {
-            ui.label(if frame.gpu {
-                "Traitement mixte · tons GPU"
-            } else {
-                "Traitement CPU"
-            });
+            ui.label(
+                egui::RichText::new(if frame.gpu {
+                    "Traitement mixte · tons GPU"
+                } else {
+                    "Traitement CPU"
+                })
+                .weak(),
+            );
         }
-        ui.heading("Acquisition · Media Foundation");
+    }
+
+    fn capture_diagnostics(&mut self, ctx: &Context, ui: &mut egui::Ui) {
         ui.label(&self.status);
         if let Some(camera) = self.cameras.get(self.camera) {
             ui.label(&camera.name);
@@ -3718,43 +3760,46 @@ impl App {
                 );
             }
         }
-        if ui.button("Ouvrir une image de test").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
-                .pick_file()
-            {
-                self.open_test(path);
-            }
-        }
-        if ui.button("Exporter le journal technique").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name("mandalens-diagnostic.txt")
-                .save_file()
-            {
-                let mut log = format!(
-                    "MandaLens {} · Media Foundation\n",
-                    env!("CARGO_PKG_VERSION")
-                );
-                for camera in &self.cameras {
-                    log.push_str(&format!("Périphérique · {}\n", camera.name));
-                }
-                for mode in &self.modes {
-                    log.push_str(&format!("Mode · {}\n", mode.label()));
-                }
-                if let Some(Ok(entries)) = &self.directshow {
-                    for entry in entries {
-                        log.push_str(&format!("DirectShow · {entry}\n"));
-                    }
-                }
-                log.push_str(&self.events.join("\n"));
-                self.notice = std::fs::write(path, log)
-                    .map_or_else(|e| e.to_string(), |_| "Journal enregistré".into());
-            }
-        }
-        ui.separator();
-        ui.heading("Projection");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Actualiser les écrans").clicked() {
+            if icons::settings_tab(ui, Icon::Folder, "Ouvrir une image de test", false).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+                    .pick_file()
+                {
+                    self.open_test(path);
+                }
+            }
+            if icons::settings_tab(ui, Icon::Document, "Exporter le journal", false).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("mandalens-diagnostic.txt")
+                    .save_file()
+                {
+                    let mut log = format!(
+                        "MandaLens {} · Media Foundation\n",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    for camera in &self.cameras {
+                        log.push_str(&format!("Périphérique · {}\n", camera.name));
+                    }
+                    for mode in &self.modes {
+                        log.push_str(&format!("Mode · {}\n", mode.label()));
+                    }
+                    if let Some(Ok(entries)) = &self.directshow {
+                        for entry in entries {
+                            log.push_str(&format!("DirectShow · {entry}\n"));
+                        }
+                    }
+                    log.push_str(&self.events.join("\n"));
+                    self.notice = std::fs::write(path, log)
+                        .map_or_else(|e| e.to_string(), |_| "Journal enregistré".into());
+                }
+            }
+        });
+    }
+
+    fn projection_settings(&mut self, ctx: &Context, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if icons::settings_tab(ui, Icon::Rotate, "Actualiser", false).clicked() {
                 self.displays = projection::displays();
             }
             egui::ComboBox::from_id_salt("écrans")
@@ -3773,32 +3818,31 @@ impl App {
                     }
                 });
         });
-        choices(
-            ui,
-            "rideau",
-            &mut self.curtain,
-            [
+        ui.horizontal_wrapped(|ui| {
+            for (value, text) in [
                 (Curtain::Image, "Image"),
-                (Curtain::Noir, "Écran noir"),
-                (Curtain::Blanc, "Écran blanc"),
-            ],
-        );
-        slider(
-            ui,
-            &mut self.projection_zoom,
-            1.0..=3.0,
-            "Zoom de projection",
-        );
+                (Curtain::Noir, "Noir"),
+                (Curtain::Blanc, "Blanc"),
+            ] {
+                ui.selectable_value(&mut self.curtain, value, text);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Zoom");
+            ui.add(egui::Slider::new(&mut self.projection_zoom, 1.0..=3.0).suffix(" ×"));
+        });
         self.cfg.projection_zoom = Some(self.projection_zoom);
+        let hold = icons::named_button(
+            ui,
+            Icon::Pause,
+            if self.projection_hold.is_some() {
+                "Reprendre la projection"
+            } else {
+                "Geler la projection"
+            },
+        );
         if ui
-            .add_enabled(
-                self.after.is_some() || self.projection_hold.is_some(),
-                egui::Button::new(if self.projection_hold.is_some() {
-                    "Reprendre la projection"
-                } else {
-                    "Geler la projection"
-                }),
-            )
+            .add_enabled(self.after.is_some() || self.projection_hold.is_some(), hold)
             .clicked()
         {
             self.projection_hold = if self.projection_hold.is_some() {
@@ -3810,7 +3854,6 @@ impl App {
                 })
             };
         }
-        ui.separator();
     }
 
     fn android_options(&mut self, ui: &mut egui::Ui) {
@@ -5579,6 +5622,101 @@ fn control_card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
+fn system_card(ui: &mut egui::Ui, icon: Icon, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(ui.visuals().window_stroke)
+        .corner_radius(14)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                icons::emblem_sized(ui, icon, 27.0);
+                ui.label(egui::RichText::new(title).size(16.0).strong());
+            });
+            ui.add_space(6.0);
+            contents(ui);
+        });
+}
+
+fn appearance_choice(
+    ui: &mut egui::Ui,
+    light: bool,
+    selected: bool,
+    title: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(132.0, 71.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, title)
+    });
+    let visual = ui.visuals();
+    let paint = ui.painter();
+    let border = if selected || response.hovered() {
+        visual.selection.stroke
+    } else {
+        visual.window_stroke
+    };
+    paint.rect(
+        rect,
+        10,
+        if selected {
+            visual.selection.bg_fill
+        } else {
+            visual.panel_fill
+        },
+        border,
+        egui::StrokeKind::Inside,
+    );
+    let preview = Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(116.0, 39.0));
+    let (base, surface, hardware) = if light {
+        (
+            Color32::from_rgb(238, 245, 251),
+            Color32::WHITE,
+            Color32::from_rgb(26, 101, 145),
+        )
+    } else {
+        (
+            Color32::from_rgb(8, 16, 29),
+            Color32::from_rgb(18, 38, 59),
+            icons::ACCENT,
+        )
+    };
+    paint.rect_filled(preview, 6, base);
+    paint.rect_filled(
+        Rect::from_min_size(preview.min + egui::vec2(7.0, 7.0), egui::vec2(8.0, 25.0)),
+        3,
+        hardware,
+    );
+    let screen = Rect::from_min_size(preview.min + egui::vec2(24.0, 7.0), egui::vec2(84.0, 25.0));
+    paint.rect(
+        screen,
+        4,
+        surface,
+        egui::Stroke::new(1.0_f32, hardware.gamma_multiply(0.5)),
+        egui::StrokeKind::Inside,
+    );
+    paint.text(
+        rect.center_bottom() - egui::vec2(0.0, 12.0),
+        egui::Align2::CENTER_CENTER,
+        title,
+        egui::FontId::proportional(13.0),
+        visual.text_color(),
+    );
+    if selected {
+        let center = preview.right_top() + egui::vec2(-5.0, 5.0);
+        paint.circle_filled(center, 6.5, visual.selection.stroke.color);
+        paint.add(egui::Shape::line(
+            vec![
+                center + egui::vec2(-3.0, 0.0),
+                center + egui::vec2(-1.0, 2.0),
+                center + egui::vec2(3.0, -2.0),
+            ],
+            egui::Stroke::new(1.35_f32, if light { Color32::WHITE } else { base }),
+        ));
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn control_label(ui: &mut egui::Ui, icon: Icon, label: &str) {
     ui.horizontal(|ui| {
         icons::emblem_sized(ui, icon, 24.0);
@@ -5863,25 +6001,26 @@ fn backdrop(ctx: &Context, has_image: bool) {
     }
     let painter = ctx.layer_painter(egui::LayerId::background());
     painter.rect_filled(rect, 0, stage_color(ctx));
-    let id = egui::Id::new(("mandalens-backdrop", has_image));
+    let light = !ctx.style().visuals.dark_mode;
+    let id = egui::Id::new(("mandalens-backdrop", light, !light && has_image));
     let stored = ctx.data(|data| data.get_temp::<TextureHandle>(id));
     let texture = stored.or_else(|| {
-        let bytes: &[u8] = if has_image {
-            include_bytes!("../assets/mandalens-apercu.jpg")
-        } else {
-            include_bytes!("../assets/mandalens-accueil.jpg")
+        let (name, bytes): (_, &[u8]) = match (light, has_image) {
+            (true, _) => (
+                "Fond clair",
+                include_bytes!("../assets/mandalens-accueil-clair.jpg"),
+            ),
+            (false, true) => (
+                "Fond aperçu",
+                include_bytes!("../assets/mandalens-apercu.jpg"),
+            ),
+            (false, false) => (
+                "Fond accueil",
+                include_bytes!("../assets/mandalens-accueil.jpg"),
+            ),
         };
         let pixels = image::load_from_memory(bytes).ok()?.into_rgba8();
-        let handle = texture(
-            ctx,
-            None,
-            if has_image {
-                "Fond aperçu"
-            } else {
-                "Fond accueil"
-            },
-            &pixels,
-        );
+        let handle = texture(ctx, None, name, &pixels);
         ctx.data_mut(|data| data.insert_temp(id, handle.clone()));
         Some(handle)
     });
@@ -5894,11 +6033,12 @@ fn backdrop(ctx: &Context, has_image: bool) {
             texture.id(),
             rect,
             uv,
-            if has_image {
-                Color32::from_white_alpha(46)
-            } else {
-                Color32::from_white_alpha(156)
-            },
+            Color32::from_white_alpha(match (light, has_image) {
+                (true, false) => 255,
+                (true, true) => 108,
+                (false, true) => 46,
+                (false, false) => 156,
+            }),
         );
     }
 }
@@ -5947,7 +6087,7 @@ fn stage_color(ctx: &Context) -> Color32 {
     if ctx.style().visuals.dark_mode {
         Color32::from_rgb(4, 10, 20)
     } else {
-        Color32::from_rgb(218, 234, 247)
+        Color32::from_rgb(246, 249, 253)
     }
 }
 
@@ -6019,7 +6159,14 @@ fn brand(ui: &mut egui::Ui) -> egui::Response {
             let mut title = egui::text::LayoutJob::default();
             for (text, color) in [
                 ("Manda", ui.visuals().text_color()),
-                ("Lens", crate::icons::ACCENT),
+                (
+                    "Lens",
+                    if ui.visuals().dark_mode {
+                        icons::ACCENT
+                    } else {
+                        ui.visuals().selection.stroke.color
+                    },
+                ),
             ] {
                 title.append(
                     text,
@@ -6041,6 +6188,16 @@ fn brand(ui: &mut egui::Ui) -> egui::Response {
     )
 }
 
+const TOOLBAR_TILE_SIZE: egui::Vec2 = egui::vec2(47.0, 46.0);
+
+#[derive(Clone, Copy)]
+struct ToolbarDrag {
+    id: &'static str,
+    visible: bool,
+}
+
+type ToolbarTarget = (Bar, Option<&'static str>);
+
 fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>) {
     let catalogue = toolbar_catalogue();
     let mut reset = false;
@@ -6052,6 +6209,13 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
     });
 
     let mut movement = None;
+    let ctx = ui.ctx().clone();
+    let preview_id = ui.id().with("position-du-bouton");
+    let drag = egui::DragAndDrop::payload::<ToolbarDrag>(&ctx);
+    let preview = drag
+        .as_ref()
+        .and_then(|_| ctx.data(|data| data.get_temp::<ToolbarTarget>(preview_id)));
+    let mut target = None;
     for (bar, icon) in [
         (Bar::Top, Icon::Screen),
         (Bar::Left, Icon::Sliders),
@@ -6062,7 +6226,9 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
             let slots = placements
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| entry.bar == bar)
+                .filter(|(_, entry)| {
+                    entry.bar == bar && drag.as_ref().is_none_or(|drag| drag.id != entry.id)
+                })
                 .filter_map(|(index, entry)| {
                     catalogue
                         .iter()
@@ -6098,9 +6264,42 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                     });
                     ui.add_space(2.0);
                     let mut positions = Vec::with_capacity(slots.len());
+                    let gap_index = preview.filter(|(destination, _)| *destination == bar).map(
+                        |(_, before)| {
+                            slots
+                                .iter()
+                                .position(|(_, button)| Some(button.id) == before)
+                                .unwrap_or(slots.len())
+                        },
+                    );
+                    let mut gap = None;
                     let rail = ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(9.0, 6.0);
-                        for (position, &(index, button)) in slots.iter().enumerate() {
+                        for position in 0..=slots.len() {
+                            if gap_index == Some(position) {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(TOOLBAR_TILE_SIZE, egui::Sense::hover());
+                                ui.painter().rect(
+                                    rect,
+                                    9,
+                                    ui.visuals().selection.bg_fill,
+                                    egui::Stroke::new(1.5_f32, accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let center = rect.center();
+                                ui.painter().line_segment(
+                                    [center - egui::vec2(6.0, 0.0), center + egui::vec2(6.0, 0.0)],
+                                    egui::Stroke::new(1.5_f32, accent),
+                                );
+                                ui.painter().line_segment(
+                                    [center - egui::vec2(0.0, 6.0), center + egui::vec2(0.0, 6.0)],
+                                    egui::Stroke::new(1.5_f32, accent),
+                                );
+                                gap = Some(rect);
+                            }
+                            let Some(&(index, button)) = slots.get(position) else {
+                                break;
+                            };
                             ui.push_id(button.id, |ui| {
                                 let response =
                                     toolbar_tile(ui, *button, &mut placements[index].visible);
@@ -6146,29 +6345,33 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                                 });
                             });
                         }
-                        if positions.is_empty() {
+                        if positions.is_empty() && gap.is_none() {
                             ui.add_sized(
                                 [ui.available_width(), 45.0],
                                 egui::Label::new("Déposer une icône ici"),
                             );
                         }
                     });
-                    (rail.response.rect, positions)
+                    (rail.response.rect, positions, gap)
                 });
-            let drag = egui::DragAndDrop::payload::<&'static str>(ui.ctx())
-                .as_deref()
-                .copied();
-            if let (Some(id), Some(pointer)) = (drag, ui.ctx().pointer_interact_pos()) {
+            let payload = egui::DragAndDrop::payload::<ToolbarDrag>(&ctx);
+            if let (Some(drag), Some(pointer)) = (payload, ctx.pointer_interact_pos()) {
                 if !ui.rect_contains_pointer(card.response.rect) {
                     return;
                 }
-                if !toolbars::accepts(bar, id) {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                let can_drop = toolbars::accepts(bar, drag.id);
+                if !can_drop {
+                    ctx.set_cursor_icon(egui::CursorIcon::NotAllowed);
                     return;
                 }
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                let (rail, positions) = card.inner;
+                let (rail, positions, gap) = card.inner;
                 let (before, marker) = toolbar_insertion(pointer, rail, &positions);
+                let hover_gap = gap.is_some_and(|rect| rect.expand(4.5).contains(pointer));
+                target = if hover_gap {
+                    preview
+                } else {
+                    Some((bar, before))
+                };
                 let painter = ui.painter();
                 painter.rect_stroke(
                     card.response.rect,
@@ -6176,20 +6379,62 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                     egui::Stroke::new(1.0_f32, accent),
                     egui::StrokeKind::Inside,
                 );
-                painter.line_segment(
-                    marker,
-                    egui::Stroke::new(7.0_f32, accent.gamma_multiply(0.23)),
-                );
-                painter.line_segment(marker, egui::Stroke::new(2.0_f32, accent));
-                if card
-                    .response
-                    .dnd_release_payload::<&'static str>()
-                    .is_some()
-                {
-                    movement = Some((id, bar, before));
+                if !hover_gap {
+                    painter.line_segment(marker, egui::Stroke::new(2.0_f32, accent));
+                }
+                if card.response.dnd_release_payload::<ToolbarDrag>().is_some() {
+                    if let Some((bar, before)) = target {
+                        movement = Some((drag.id, bar, before));
+                    }
+                    target = None;
                 }
             }
         });
+    }
+
+    if let (Some(drag), Some(pointer)) = (
+        egui::DragAndDrop::payload::<ToolbarDrag>(&ctx),
+        ctx.pointer_interact_pos(),
+    ) {
+        if !matches!(
+            ctx.output(|output| output.cursor_icon),
+            egui::CursorIcon::NotAllowed
+        ) {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if let Some(button) = catalogue.iter().find(|button| button.id == drag.id) {
+            egui::Area::new(preview_id.with("icone-portee"))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .constrain(false)
+                .fixed_pos(pointer + egui::vec2(14.0, 13.0))
+                .show(&ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(TOOLBAR_TILE_SIZE, egui::Sense::hover());
+                    paint_toolbar_tile(ui, *button, rect, drag.visible, true);
+                });
+        }
+        let bounds = ui.clip_rect();
+        if bounds.contains(pointer) {
+            let edge = 27.0;
+            let down = (pointer.y - bounds.bottom() + edge).max(0.0);
+            let up = (bounds.top() + edge - pointer.y).max(0.0);
+            if up != down {
+                ui.scroll_with_delta_animation(
+                    egui::vec2(0.0, (up - down) * 0.45),
+                    egui::style::ScrollAnimation::none(),
+                );
+                ctx.request_repaint();
+            }
+        }
+    }
+    if target != preview {
+        ctx.data_mut(|data| {
+            data.remove::<ToolbarTarget>(preview_id);
+            if let Some(target) = target {
+                data.insert_temp(preview_id, target);
+            }
+        });
+        ctx.request_repaint();
     }
 
     if reset {
@@ -6254,68 +6499,75 @@ fn toolbar_insertion(
     )
 }
 
-fn toolbar_tile(ui: &mut egui::Ui, button: ToolbarButton, visible: &mut bool) -> egui::Response {
-    let width = 47.0;
-    let size = egui::vec2(width, 46.0);
-    let accent = ui.visuals().selection.stroke.color;
-    let visuals = ui.visuals().clone();
-    let drag_id = ui.id().with("deplacer");
-    let ghost = ui.ctx().is_being_dragged(drag_id);
-    let tile = ui.dnd_drag_source(drag_id, button.id, |ui| {
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let hover = ui.rect_contains_pointer(rect);
-        let painter = ui.painter();
-        let stroke = if ghost || hover {
+fn paint_toolbar_tile(
+    ui: &mut egui::Ui,
+    button: ToolbarButton,
+    rect: Rect,
+    visible: bool,
+    held: bool,
+) {
+    let visual = ui.visuals();
+    let accent = visual.selection.stroke.color;
+    let active = held || ui.rect_contains_pointer(rect);
+    ui.painter().rect(
+        rect,
+        9,
+        if active {
+            visual.selection.bg_fill
+        } else {
+            visual.panel_fill
+        },
+        if active {
             egui::Stroke::new(1.0_f32, accent)
         } else {
-            visuals.window_stroke
-        };
-        painter.rect(
-            rect,
-            9,
-            if ghost || hover {
-                visuals.selection.bg_fill
+            visual.window_stroke
+        },
+        egui::StrokeKind::Inside,
+    );
+    let image_rect = Rect::from_center_size(
+        rect.center()
+            - if held {
+                egui::Vec2::ZERO
             } else {
-                visuals.panel_fill
+                egui::vec2(2.0, 4.0)
             },
-            stroke,
-            egui::StrokeKind::Inside,
-        );
-        let image_rect = Rect::from_center_size(
-            rect.center() - egui::vec2(2.0, 4.0),
-            egui::Vec2::splat(28.0),
-        );
-        {
-            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(image_rect));
-            if !*visible {
-                ui.multiply_opacity(0.42);
+        egui::Vec2::splat(28.0),
+    );
+    {
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(image_rect));
+        if !visible {
+            ui.multiply_opacity(0.42);
+        }
+        match button.action {
+            Action::Standard(icon) => icons::emblem_sized(ui, icon, 28.0),
+            Action::Frozen(tool) => {
+                if let Some(&(_, icon, _)) = FROZEN_TOOLS
+                    .iter()
+                    .flatten()
+                    .find(|(choice, _, _)| *choice == tool)
+                {
+                    icons::emblem_sized(ui, icon, 28.0);
+                }
             }
-            match button.action {
-                Action::Standard(icon) => icons::emblem_sized(ui, icon, 28.0),
-                Action::Frozen(tool) => {
-                    if let Some(&(_, icon, _)) = FROZEN_TOOLS
-                        .iter()
-                        .flatten()
-                        .find(|(choice, _, _)| *choice == tool)
-                    {
-                        icons::emblem_sized(ui, icon, 28.0);
-                    }
-                }
-                Action::Annotation(glyph) => {
-                    crate::annotations::paint_glyph(
-                        ui.painter(),
-                        glyph,
-                        image_rect.center(),
-                        accent,
-                    );
-                }
+            Action::Annotation(glyph) => {
+                crate::annotations::paint_glyph(ui.painter(), glyph, image_rect.center(), accent);
             }
         }
-        rect
+    }
+}
+
+fn toolbar_tile(ui: &mut egui::Ui, button: ToolbarButton, visible: &mut bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(TOOLBAR_TILE_SIZE, egui::Sense::click_and_drag());
+    response.dnd_set_drag_payload(ToolbarDrag {
+        id: button.id,
+        visible: *visible,
     });
-    let eye_center = tile.inner.right_bottom() - egui::vec2(10.0, 10.0);
+    paint_toolbar_tile(ui, button, rect, *visible, false);
+    let visuals = ui.visuals();
+    let accent = visuals.selection.stroke.color;
+    let eye_center = rect.right_bottom() - egui::vec2(10.0, 10.0);
     let eye = Rect::from_center_size(eye_center, egui::Vec2::splat(19.0));
-    if !ghost {
+    {
         let toggle = ui.interact(eye, ui.id().with("visibilite"), egui::Sense::click());
         toggle.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *visible, button.label)
@@ -6362,7 +6614,9 @@ fn toolbar_tile(ui: &mut egui::Ui, button: ToolbarButton, visible: &mut bool) ->
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(format!("{hint} · {}", button.label));
     }
-    tile.response.on_hover_text(button.label)
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(button.label)
 }
 
 fn theme(ctx: &Context, light: bool) {
@@ -6370,12 +6624,12 @@ fn theme(ctx: &Context, light: bool) {
         (
             egui::Theme::Light,
             egui::Visuals::light(),
-            [240, 248, 255],
-            [227, 240, 254],
-            [195, 230, 249],
-            [163, 193, 218],
-            [16, 40, 64],
-            [0, 92, 140],
+            [253, 254, 255],
+            [237, 244, 250],
+            [211, 232, 248],
+            [179, 201, 220],
+            [15, 41, 65],
+            [0, 96, 150],
         )
     } else {
         (
@@ -6391,6 +6645,9 @@ fn theme(ctx: &Context, light: bool) {
     };
     let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
     visuals.panel_fill = rgb(panel);
+    if light {
+        visuals.window_shadow.color = Color32::from_black_alpha(44);
+    }
     visuals.window_fill = rgb(panel);
     visuals.extreme_bg_color = rgb(surface);
     visuals.faint_bg_color = rgb(surface);
@@ -6477,8 +6734,17 @@ mod layout_tests {
         let source = tiles[1].center();
         let target = tiles[7].center() - egui::vec2(15.0, 0.0);
         frame(vec![egui::Event::PointerMoved(source), press(source, true)]);
-        frame(vec![egui::Event::PointerMoved(target)]);
-        assert!(egui::DragAndDrop::has_payload_of_type::<&'static str>(&ctx));
+        let preview = frame(vec![egui::Event::PointerMoved(target)]);
+        assert_eq!(
+            preview.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+        assert!(egui::DragAndDrop::has_payload_of_type::<ToolbarDrag>(&ctx));
+        let preview = frame(vec![]);
+        let fill = ctx.style().visuals.selection.bg_fill;
+        assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.rect == tiles[7] && rect.fill == fill
+        )));
         frame(vec![press(target, false)]);
         frame(vec![]);
         let source = tiles[7].center();
@@ -6497,6 +6763,36 @@ mod layout_tests {
         assert_eq!(left[0].id, "phone");
         assert!(!left[0].visible);
         assert_eq!(left[1].id, "source");
+    }
+
+    #[test]
+    fn light_theme_uses_its_own_backdrop_and_restores_the_dark_texture() {
+        let ctx = Context::default();
+        let get_texture = |light, has_image| {
+            theme(&ctx, light);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 550.0))),
+                    ..Default::default()
+                },
+                |ctx| backdrop(ctx, has_image),
+            );
+            ctx.data(|data| {
+                data.get_temp::<TextureHandle>(egui::Id::new((
+                    "mandalens-backdrop",
+                    light,
+                    !light && has_image,
+                )))
+            })
+            .unwrap()
+            .id()
+        };
+        let dark = get_texture(false, false);
+        let light = get_texture(true, false);
+        assert_ne!(dark, light);
+        assert_eq!(light, get_texture(true, true));
+        assert_eq!(dark, get_texture(false, false));
+        assert_ne!(dark, get_texture(false, true));
     }
 
     #[test]
