@@ -1,0 +1,188 @@
+--- a/server/src/main/java/com/genymobile/scrcpy/device/DesktopConnection.java
++++ b/server/src/main/java/com/genymobile/scrcpy/device/DesktopConnection.java
+@@ -11,6 +11,7 @@
+ import java.io.Closeable;
+ import java.io.FileDescriptor;
+ import java.io.IOException;
++import java.io.InputStream;
+ import java.nio.charset.StandardCharsets;
+ 
+ public final class DesktopConnection implements Closeable {
+@@ -164,6 +165,10 @@
+         IO.writeFully(fd, buffer, 0, buffer.length);
+     }
+ 
++    public InputStream getVideoInputStream() throws IOException {
++        return videoSocket.getInputStream();
++    }
++
+     public FileDescriptor getVideoFd() {
+         return videoFd;
+     }
+--- a/server/src/main/java/com/genymobile/scrcpy/Server.java
++++ b/server/src/main/java/com/genymobile/scrcpy/Server.java
+@@ -149,7 +149,11 @@
+                         surfaceCapture = new ScreenCapture(controller, options);
+                     }
+                 } else {
+-                    surfaceCapture = new CameraCapture(options);
++                    CameraCapture camera = new CameraCapture(options);
++                    if ("1".equals(System.getenv("MANDALENS_FOCUS"))) {
++                        camera.enableMandaLensFocus(connection.getVideoInputStream());
++                    }
++                    surfaceCapture = camera;
+                 }
+                 SurfaceEncoder surfaceEncoder = new SurfaceEncoder(surfaceCapture, videoStreamer, options);
+                 asyncProcessors.add(surfaceEncoder);
+--- a/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
++++ b/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
+@@ -88,7 +88,7 @@
+         writePacket(codecBuffer, pts, config, keyFrame);
+     }
+ 
+-    public void writeSessionMeta(int width, int height, boolean isClientResize) throws IOException {
++    public void writeSessionMeta(int width, int height, boolean isClientResize, int extensionFlags) throws IOException {
+         if (sendStreamMeta) {
+             headerBuffer.clear();
+ 
+@@ -96,7 +96,7 @@
+             if (isClientResize) {
+                 flags |= 1;
+             }
+-            headerBuffer.putInt(flags);
++            headerBuffer.putInt(flags | extensionFlags);
+             headerBuffer.putInt(width);
+             headerBuffer.putInt(height);
+             headerBuffer.flip();
+--- a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
+@@ -143,7 +143,8 @@
+                             // The reset is due to a resize initiated by the client
+                             boolean isClientResize = (resetReasons & CaptureControl.RESET_REASON_CLIENT_RESIZED) != 0
+                                     && (resetReasons & CaptureControl.RESET_REASON_DISPLAY_PROPERTIES_CHANGED) == 0;
+-                            streamer.writeSessionMeta(size.getWidth(), size.getHeight(), isClientResize);
++                            int focusFlags = capture instanceof CameraCapture ? ((CameraCapture) capture).getMandaLensFocusFlags() : 0;
++                            streamer.writeSessionMeta(size.getWidth(), size.getHeight(), isClientResize, focusFlags);
+ 
+                             // If a reset is requested during encode(), it will interrupt the encoding by an EOS
+                             encode(mediaCodec, streamer);
+--- a/server/src/main/java/com/genymobile/scrcpy/video/CameraCapture.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/CameraCapture.java
+@@ -35,6 +35,7 @@
+ import android.view.Surface;
+ 
+ import java.io.IOException;
++import java.io.InputStream;
+ import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.List;
+@@ -67,6 +68,12 @@
+     private final float angle;
+     private final boolean initialTorch;
+     private float zoom;
++    private InputStream mandalensFocusInput;
++    private float minimumFocusDistance;
++
++    // Updated on the camera handler, like the repeating request.
++    private int mandalensFocusValue = 255;
++    private Integer automaticFocusMode;
+ 
+     private VideoConstraints videoConstraints;
+ 
+@@ -122,6 +129,9 @@
+ 
+             Ln.i("Using camera '" + cameraId + "'");
+             cameraDevice = openCamera(cameraId);
++            if (mandalensFocusInput != null) {
++                configureMandaLensFocus();
++            }
+         } catch (CameraAccessException | InterruptedException e) {
+             throw new IOException(e);
+         }
+@@ -327,6 +337,10 @@
+                         requestBuilder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+                     }
+ 
++                    automaticFocusMode = requestBuilder.get(CaptureRequest.CONTROL_AF_MODE);
++                    if (minimumFocusDistance > 0 && mandalensFocusValue != 255) {
++                        applyMandaLensFocus();
++                    }
+                     CaptureRequest request = requestBuilder.build();
+                     setRepeatingRequest(session, request);
+                     currentSession = session;
+@@ -533,6 +547,75 @@
+         return zoomRange.clamp(value);
+     }
+ 
++    public void enableMandaLensFocus(InputStream input) {
++        mandalensFocusInput = input;
++    }
++
++    public int getMandaLensFocusFlags() {
++        // Low bits of the scrcpy session flags, enabled only for the MandaLens client.
++        return mandalensFocusInput == null ? 0 : 4 | (minimumFocusDistance > 0 ? 2 : 0);
++    }
++
++    private void configureMandaLensFocus() {
++        try {
++            CameraCharacteristics camera = ServiceManager.getCameraManager().getCameraCharacteristics(cameraId);
++            Float minimum = camera.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
++            int[] capabilities = camera.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
++            int[] modes = camera.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
++            if (minimum == null || !Float.isFinite(minimum) || minimum <= 0 || highSpeed
++                    || capabilities == null || Arrays.stream(capabilities)
++                        .noneMatch(value -> value == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
++                    || modes == null || Arrays.stream(modes).noneMatch(value -> value == CaptureRequest.CONTROL_AF_MODE_OFF)) {
++                return;
++            }
++            minimumFocusDistance = minimum;
++            Thread reader = new Thread(this::readMandaLensFocus, "mandalens-focus");
++            reader.setDaemon(true);
++            reader.start();
++        } catch (CameraAccessException e) {
++            Ln.w("Could not read manual focus capabilities: " + e.getMessage());
++        }
++    }
++
++    private void readMandaLensFocus() {
++        try {
++            int value;
++            while ((value = mandalensFocusInput.read()) >= 0) {
++                if (value <= 100 || value == 255) {
++                    int requested = value;
++                    cameraHandler.post(() -> setMandaLensFocus(requested));
++                }
++            }
++        } catch (IOException ignored) {
++            // The client closes the video socket to stop the session.
++        }
++    }
++
++    private void setMandaLensFocus(int value) {
++        if (mandalensFocusValue == value) {
++            return;
++        }
++        mandalensFocusValue = value;
++        if (currentSession != null && requestBuilder != null) {
++            try {
++                applyMandaLensFocus();
++                setRepeatingRequest(currentSession, requestBuilder.build());
++            } catch (CameraAccessException | IllegalArgumentException | IllegalStateException e) {
++                Ln.w("Could not set manual focus: " + e.getMessage());
++            }
++        }
++    }
++
++    private void applyMandaLensFocus() {
++        if (mandalensFocusValue == 255) {
++            requestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, null);
++            requestBuilder.set(CaptureRequest.CONTROL_AF_MODE, automaticFocusMode);
++        } else {
++            requestBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
++            requestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, minimumFocusDistance * mandalensFocusValue / 100f);
++        }
++    }
++
+     private void assertCameraThread() {
+         assert Thread.currentThread() == cameraThread;
+     }

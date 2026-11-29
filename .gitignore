@@ -1,0 +1,10 @@
+/target/
+/dist/
+/config/
+/profiles/
+/captures/
+/logs/
+/models/
+
+/assets/neural/*.onnx
+/assets/neural/runtime/*.dll

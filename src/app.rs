@@ -1,0 +1,4639 @@
+use crate::{
+    annotations::Annotations,
+    capture::{self, android, Camera, Capture, Mode},
+    config::{self, Config},
+    direct::{self, PROFILE as DIRECT_PROFILE},
+    gpu::{Engine, Gpu},
+    icons::{self, Icon},
+    pipeline::{self, Noise, Pipeline, Settings, Threshold},
+    projection::{self, Curtain, UV},
+    Options,
+};
+use eframe::egui::{self, Color32, Context, Key, Pos2, Rect, TextureHandle};
+use image::RgbaImage;
+use std::{
+    path::PathBuf,
+    sync::{
+        mpsc::{self, Receiver},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub enum Comparison {
+    #[default]
+    Amelioree,
+    Originale,
+    Juxtaposee,
+    Separateur,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub enum Export {
+    Originale,
+    #[default]
+    Amelioree,
+    Annotee,
+    Comparaison,
+    #[serde(skip)]
+    Selection,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pane {
+    Source,
+    Android,
+    Photo,
+    Image,
+    Advanced,
+}
+
+const COMPACT_COMMAND_HEIGHT: f32 = 42.0;
+
+const QUALITY_MODES: [(&str, &str, &str, Icon); 3] = [
+    (
+        DIRECT_PROFILE,
+        "Direct net",
+        "Éclaircit les ombres et rend les traits plus lisibles.",
+        Icon::Live,
+    ),
+    (
+        "hd-paper",
+        "Copie d’élève",
+        "Un papier clair et des carreaux visibles.",
+        Icon::Document,
+    ),
+    (
+        "hd-ultra",
+        "Ultra HD",
+        "Fusionne plusieurs vues et fige la page.",
+        Icon::Fusion,
+    ),
+];
+
+fn change_quality_profile(config: &mut Config, clicked: &str) {
+    let next = if config.profile == clicked {
+        "original"
+    } else {
+        clicked
+    };
+    let old = &config.filters;
+    config.filters = Settings {
+        intensity: old.intensity,
+        rotation: old.rotation,
+        rotation_degrees: old.rotation_degrees,
+        zoom: old.zoom,
+        perspective: old.perspective,
+        corners: old.corners,
+        anti_flicker: old.anti_flicker,
+        direct_net: next == DIRECT_PROFILE,
+        grid_strength: if next == "hd-paper" { 20 } else { 0 },
+        student_paper: matches!(next, "hd-paper" | "hd-ultra"),
+        fusion_frames: match next {
+            "hd-paper" => 4,
+            "hd-ultra" => config
+                .burst_size
+                .filter(|v| matches!(v, 4 | 8 | 16 | 32))
+                .unwrap_or(8),
+            _ => 0,
+        },
+        ..Default::default()
+    };
+    config.profile = next.into();
+    config.comparison = Comparison::Amelioree;
+}
+
+fn migrate_quality_profile(config: &mut Config) {
+    let canonical = direct::canonical_profile(&config.profile);
+    if canonical != config.profile {
+        config.profile = canonical.into();
+        config.filters.direct_net = true;
+        config.filters.natural_paper = false;
+        config.filters.fusion_frames = 0;
+        config.filters.engine_mode = crate::engine::Mode::Manuel;
+    }
+}
+
+enum Discovery {
+    Cameras(Result<Vec<Camera>, String>),
+    Modes(Result<Vec<Mode>, String>),
+    DirectShow(Result<Vec<String>, String>),
+}
+
+struct Work {
+    generation: u64,
+    source: Arc<RgbaImage>,
+    raw: Arc<RgbaImage>,
+    samples: Vec<Arc<RgbaImage>>,
+    settings: Settings,
+    engine: Engine,
+    still: bool,
+    capture_ultra: bool,
+    finish_ultra: bool,
+    held_views: u32,
+    enhance_frozen: bool,
+    stream: u64,
+    received: Instant,
+}
+
+struct Processed {
+    base: Arc<RgbaImage>,
+    observations: u32,
+    gpu: bool,
+    gpu_error: Option<String>,
+    analysis: crate::engine::Analysis,
+    model: Option<String>,
+    restored: bool,
+    upscaled: bool,
+    student_paper: bool,
+    original: Arc<RgbaImage>,
+    output: RgbaImage,
+    time: Duration,
+    latency: Duration,
+    generation: u64,
+}
+
+pub struct App {
+    cfg: Config,
+    adapter: String,
+    dir: Option<PathBuf>,
+    saved: Vec<u8>,
+    changed: Instant,
+    discovery: Option<Receiver<Discovery>>,
+    cameras: Vec<Camera>,
+    camera: usize,
+    modes: Vec<Mode>,
+    directshow: Option<Result<Vec<String>, String>>,
+    mode: usize,
+    pane: Option<Pane>,
+    last_pane: Pane,
+    selecting: bool,
+    selecting_text: bool,
+    text_base: Option<Arc<RgbaImage>>,
+    selection: Option<Rect>,
+    selection_start: Option<Pos2>,
+    capture: Option<Capture>,
+    using_phone: bool,
+    phone_status: Option<String>,
+    android_help: bool,
+    wanted: bool,
+    stream: u64,
+    generation: u64,
+    send: mpsc::SyncSender<Work>,
+    receive: Receiver<Processed>,
+    busy: bool,
+    burst: Option<crate::ultra::Burst>,
+    held: Option<(Arc<RgbaImage>, u32)>,
+    samples: Vec<Arc<RgbaImage>>,
+    last: Option<(Arc<RgbaImage>, Instant)>,
+    output: Option<Processed>,
+    before: Option<TextureHandle>,
+    after: Option<TextureHandle>,
+    pending: bool,
+    frozen: bool,
+    frozen_enhancement: bool,
+    test: Option<PathBuf>,
+    split: f32,
+    fullscreen: bool,
+    diagnostic: bool,
+    status: String,
+    notice: String,
+    events: Vec<String>,
+    captured: u64,
+    dropped: u64,
+    presented: u64,
+    rate_sample: (Instant, u64, u64),
+    rates: (f64, f64),
+    annotations: Annotations,
+    projection: bool,
+    projection_started: bool,
+    projection_hold: Option<TextureHandle>,
+    projection_zoom: f32,
+    curtain: Curtain,
+    displays: Vec<projection::Display>,
+    profile_name: String,
+    clipboard: Option<arboard::Clipboard>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
+        let ctx = &cc.egui_ctx;
+        let mut notice = String::new();
+        let dir = config::directory(opts.portable)
+            .map_err(|error| {
+                notice = format!("Enregistrement des réglages indisponible · {error}");
+            })
+            .ok();
+        let mut cfg = dir
+            .as_deref()
+            .map(config::load)
+            .transpose()
+            .unwrap_or_else(|error| {
+                notice = format!("Configuration illisible · {error}");
+                None
+            })
+            .unwrap_or_default();
+        if cfg.profile.is_empty() && cfg.filters == Settings::default() {
+            cfg.profile = DIRECT_PROFILE.into();
+            cfg.filters.direct_net = true;
+        }
+        migrate_quality_profile(&mut cfg);
+        if let Some(id) = opts.profile {
+            if let Some(settings) = pipeline::profile(&id) {
+                cfg.filters = settings;
+                cfg.profile = direct::canonical_profile(&id).into();
+            }
+        }
+        if let Some(index) = opts.projector {
+            cfg.projector = index;
+        }
+        let projection_zoom = cfg.projection_zoom.unwrap_or(1.0).clamp(1.0, 3.0);
+        let saved = serde_json::to_vec(&cfg).unwrap_or_default();
+        let (send, jobs) = mpsc::sync_channel::<Work>(1);
+        let (results, receive) = mpsc::sync_channel(1);
+        let repaint = ctx.clone();
+        let gpu = cc.wgpu_render_state.clone().map(Gpu::new).transpose();
+        let adapter = match &gpu {
+            Ok(Some(gpu)) => gpu.name.clone(),
+            Ok(None) => "Calcul GPU indisponible".into(),
+            Err(error) => format!("Calcul GPU indisponible · {error}"),
+        };
+        let mut gpu = gpu.ok().flatten();
+        thread::spawn(move || {
+            let mut pipeline = Pipeline::default();
+            let mut restoration = crate::restoration::Restorer::default();
+            let mut fusion = crate::fusion_hd::FusionHd::default();
+            let mut last_stamp = None;
+            let mut generation = None;
+            let mut mean_ms = 0.0_f32;
+            let mut limited = false;
+            let mut blocked_live = None;
+            while let Ok(work) = jobs.recv() {
+                let source = (work.generation, work.stream);
+                if generation != Some(source) {
+                    fusion = Default::default();
+                    last_stamp = None;
+                    pipeline = Pipeline::default();
+                    restoration.reset_stream();
+                    generation = Some(source);
+                    limited = false;
+                    blocked_live = None;
+                    mean_ms = 0.0;
+                }
+                let start = Instant::now();
+                let analysis = crate::engine::analyze(&work.source);
+                let mut settings = work.settings;
+                if work.capture_ultra {
+                    // Keep the preview and fusion quick while collecting camera frames.
+                    settings.student_paper = false;
+                    settings.natural_paper = false;
+                    settings.sharpen = 0.0;
+                    settings.restoration = crate::restoration::Model::Aucun;
+                    settings.neural_model = crate::sr::Model::Aucun;
+                    settings.neural = false;
+                } else if work.finish_ultra {
+                    settings.sharpen = settings.sharpen.max(0.33);
+                    settings.edge = settings.edge.max(3.0);
+                }
+                if !work.still {
+                    limited = mean_ms > if limited { 26.0 } else { 42.0 };
+                }
+                let requested = (settings.shadows, settings.sharpen);
+                crate::engine::tune(&mut settings, analysis, limited && !work.still);
+                if settings.engine_mode == crate::engine::Mode::Eco {
+                    settings.shadows = requested.0;
+                    settings.sharpen = requested.1;
+                }
+                if work.still {
+                    settings.temporal = 0.0;
+                    settings.anti_flicker = false;
+                }
+                let (base, observations) = if !work.still
+                    && settings.fusion_frames > 0
+                    && last_stamp != Some(work.received)
+                {
+                    if last_stamp.is_some_and(|t| {
+                        work.received.saturating_duration_since(t) > Duration::from_secs(1)
+                    }) {
+                        fusion = Default::default();
+                    }
+                    last_stamp = Some(work.received);
+                    let (img, n) = fusion.push(&work.source, settings.fusion_frames);
+                    settings.temporal = 0.;
+                    (Arc::new(img), n)
+                } else {
+                    if settings.fusion_frames == 0 {
+                        fusion = Default::default();
+                    }
+                    (Arc::clone(&work.source), work.held_views.max(1))
+                };
+                if settings.student_paper
+                    && work.still
+                    && !work.finish_ultra
+                    && settings.fusion_frames > 0
+                    && !settings.perspective
+                {
+                    if let Some(corners) = crate::perspective::detect(&work.raw) {
+                        settings.corners = corners;
+                        settings.perspective = true;
+                    }
+                }
+                if settings.natural_paper {
+                    settings.natural_paper = (work.still || observations >= 3)
+                        && analysis.detail > 1.0
+                        && analysis.high > 140
+                        && analysis.low < 150;
+                }
+                let restore = restoration_model(&settings);
+                let (mut restored, restoration_status) =
+                    restoration.apply(restore, work.engine, &base, work.received, work.still);
+                if settings.student_paper {
+                    if let Some((image, reference, _)) = &mut restored {
+                        crate::paper::keep_ink(reference, image);
+                    }
+                }
+                let (processed_source, original, stamp) = match &restored {
+                    Some((restored, original, stamp)) => (restored, original, *stamp),
+                    None => (base.as_ref(), &work.raw, work.received),
+                };
+                let (mut output, used, error) =
+                    pipeline.process_with(processed_source, &settings, gpu.as_mut(), work.engine);
+                if settings.intensity < 100 {
+                    use rayon::prelude::*;
+                    let raw = pipeline::geometry((*work.raw).clone(), &settings);
+                    if raw.dimensions() == output.dimensions() {
+                        let pct = u16::from(settings.intensity);
+                        output
+                            .par_iter_mut()
+                            .zip(raw.par_iter())
+                            .for_each(|(a, b)| {
+                                *a = ((u16::from(*a) * pct + u16::from(*b) * (100 - pct) + 50)
+                                    / 100) as u8
+                            });
+                    }
+                }
+                if work.enhance_frozen {
+                    let paper_already_corrected =
+                        settings.student_paper && settings.intensity >= 95;
+                    pipeline.enhance_frozen(&mut output, paper_already_corrected);
+                }
+                let selected = neural_model(&settings);
+                let (width, height) = output.dimensions();
+                let request = (selected, width, height);
+                let pixels = u64::from(width) * u64::from(height);
+                let mut upscaled = false;
+                let network_gpu = gpu
+                    .as_mut()
+                    .filter(|gpu| gpu.neural_available(work.engine) && error.is_none());
+                let limit = if !work.still && network_gpu.is_some() {
+                    selected.pixel_limit(true)
+                } else {
+                    selected.pixel_limit(work.still)
+                };
+                let model = if selected == crate::sr::Model::Aucun {
+                    blocked_live = None;
+                    None
+                } else if settings.threshold != Threshold::Aucun
+                    || settings.output_height != 0
+                    || settings.upscale > 1.0
+                {
+                    Some(
+                        "Sélectionne la sortie native, sans seuillage ni agrandissement classique"
+                            .into(),
+                    )
+                } else if !work.still
+                    && (!settings.neural_live || selected == crate::sr::Model::RealEsrgan)
+                {
+                    blocked_live = None;
+                    Some(format!(
+                        "{} · fige l’image pour lancer le traitement",
+                        selected.name()
+                    ))
+                } else if pixels > limit
+                    && (!work.still || selected == crate::sr::Model::RealEsrgan)
+                {
+                    Some(format!(
+                        "{} · limite de {} pixels en entrée",
+                        selected.name(),
+                        selected.pixel_limit(work.still)
+                    ))
+                } else if !work.still && blocked_live == Some(request) {
+                    output = crate::sr::bicubic(&output, selected);
+                    Some("Direct · bicubique, budget neuronal dépassé".into())
+                } else {
+                    match upscale(&output, selected, network_gpu) {
+                        Ok((enhanced, backend)) => {
+                            let ms = start.elapsed().as_secs_f32() * 1000.0;
+                            if !work.still && ms > 35.0 {
+                                blocked_live = Some(request);
+                            } else {
+                                blocked_live = None;
+                            }
+                            output = enhanced;
+                            upscaled = true;
+                            Some(format!("{} · {backend} · {ms:.0} ms", selected.name()))
+                        }
+                        Err(reason) => {
+                            if !work.still {
+                                blocked_live = Some(request);
+                                output = crate::sr::bicubic(&output, selected);
+                            }
+                            Some(reason)
+                        }
+                    }
+                };
+                let model = if work.finish_ultra && !upscaled {
+                    let available_gpu = gpu
+                        .as_mut()
+                        .filter(|gpu| gpu.neural_available(work.engine) && error.is_none());
+                    let (enhanced, method, doubled) = enhance_ultra_output(
+                        &work.raw,
+                        output,
+                        &work.samples,
+                        &settings,
+                        available_gpu,
+                    );
+                    output = enhanced;
+                    upscaled = doubled;
+                    Some(method.to_owned())
+                } else {
+                    model
+                };
+                let model = match (restoration_status, model) {
+                    (Some(a), Some(b)) => Some(format!("{a} · {b}")),
+                    (a, b) => a.or(b),
+                };
+                let elapsed = start.elapsed();
+                let elapsed_ms = elapsed.as_secs_f32() * 1000.0;
+                mean_ms = if mean_ms == 0.0 {
+                    elapsed_ms
+                } else {
+                    mean_ms + 0.10 * (elapsed_ms - mean_ms)
+                };
+                if error.is_some() {
+                    gpu = None;
+                }
+                if results
+                    .send(Processed {
+                        observations,
+                        base: Arc::clone(&base),
+                        gpu: used,
+                        gpu_error: error,
+                        analysis,
+                        model,
+                        restored: restored.is_some(),
+                        upscaled,
+                        student_paper: settings.student_paper,
+                        generation: work.generation,
+                        original: if settings.fusion_frames > 0 {
+                            Arc::clone(&work.raw)
+                        } else {
+                            Arc::clone(original)
+                        },
+                        output,
+                        time: start.elapsed(),
+                        latency: stamp.elapsed(),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                repaint.request_repaint();
+            }
+        });
+        theme(ctx, cfg.light);
+        let mut app = Self {
+            cfg,
+            adapter,
+            dir,
+            saved,
+            changed: Instant::now(),
+            discovery: None,
+            cameras: vec![],
+            camera: 0,
+            modes: vec![],
+            directshow: None,
+            mode: 0,
+            pane: None,
+            last_pane: Pane::Source,
+            selecting: false,
+            selecting_text: false,
+            text_base: None,
+            selection: None,
+            selection_start: None,
+            capture: None,
+            using_phone: false,
+            phone_status: None,
+            android_help: false,
+            wanted: false,
+            stream: 0,
+            generation: 0,
+            send,
+            receive,
+            busy: false,
+            burst: None,
+            held: None,
+            samples: Vec::new(),
+            last: None,
+            output: None,
+            before: None,
+            after: None,
+            pending: false,
+            frozen: false,
+            frozen_enhancement: false,
+            test: None,
+            split: 0.5,
+            fullscreen: opts.fullscreen,
+            diagnostic: opts.diagnostic,
+            status: "Recherche des périphériques…".into(),
+            notice,
+            events: vec![],
+            captured: 0,
+            dropped: 0,
+            presented: 0,
+            rate_sample: (Instant::now(), 0, 0),
+            rates: (0.0, 0.0),
+            annotations: Annotations::new(),
+            projection: opts.projector.is_some(),
+            projection_started: false,
+            projection_hold: None,
+            projection_zoom,
+            curtain: Curtain::default(),
+            displays: projection::displays(),
+            profile_name: String::new(),
+            clipboard: None,
+        };
+        app.discover(ctx, None);
+        if let Some(path) = opts.image {
+            app.open_test(path);
+        }
+        app
+    }
+
+    fn event(&mut self, text: String) {
+        if self.status != text {
+            if self.events.len() >= 100 {
+                self.events.remove(0);
+            }
+            self.events.push(text.clone());
+            self.status = text;
+        }
+    }
+
+    fn discover(&mut self, ctx: &Context, id: Option<String>) {
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.discovery = Some(receive);
+        thread::spawn(move || {
+            let result = match id {
+                Some(id) => Discovery::Modes(capture::modes(&id)),
+                None => Discovery::Cameras(capture::cameras()),
+            };
+            let _ = send.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self, ctx: &Context) {
+        if let Some(result) = self.discovery.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.discovery = None;
+            match result {
+                Discovery::Cameras(Ok(cameras)) => {
+                    self.cameras = cameras;
+                    self.camera = self
+                        .cameras
+                        .iter()
+                        .position(|c| c.id == self.cfg.camera)
+                        .or_else(|| {
+                            self.cameras.iter().position(|c| {
+                                let name = c.name.to_ascii_lowercase();
+                                name.contains("elpdc07") || name.contains("dc-07")
+                            })
+                        })
+                        .unwrap_or(0);
+                    self.modes.clear();
+                    if let Some(camera) = self.cameras.get(self.camera) {
+                        self.discover(ctx, Some(camera.id.clone()));
+                    } else {
+                        self.event("Aucun périphérique vidéo Media Foundation".into());
+                    }
+                }
+                Discovery::Modes(Ok(modes)) => {
+                    self.modes = modes;
+                    self.mode = self
+                        .modes
+                        .iter()
+                        .position(|m| m.label() == self.cfg.mode)
+                        .map_or(0, |i| i + 1);
+                    self.event(format!(
+                        "Media Foundation · {} mode(s) vidéo détecté(s)",
+                        self.modes.len()
+                    ));
+                }
+                Discovery::DirectShow(result) => {
+                    self.directshow = Some(result);
+                }
+                Discovery::Cameras(Err(error)) | Discovery::Modes(Err(error)) => self.event(error),
+            }
+        }
+        if let Some(capture) = self.capture.as_ref().filter(|capture| capture.finished()) {
+            let failure = capture
+                .mailbox
+                .lock()
+                .ok()
+                .and_then(|mut state| state.terminal_error.take());
+            self.capture = None;
+            if self.wanted && self.using_phone {
+                if let Some(error) = failure {
+                    self.wanted = false;
+                    self.burst = None;
+                    self.phone_status = Some(error.clone());
+                    self.event(error);
+                }
+            }
+        }
+        if self.wanted && self.capture.is_none() {
+            if self.using_phone {
+                self.event("Connexion USB au téléphone…".into());
+                self.capture = Some(Capture::start_android(self.cfg.android_camera, ctx.clone()));
+            } else if let Some(camera) = self
+                .cameras
+                .get(self.camera)
+                .filter(|_| self.discovery.is_none())
+                .cloned()
+            {
+                let mode = self
+                    .mode
+                    .checked_sub(1)
+                    .and_then(|i| self.modes.get(i))
+                    .cloned();
+                self.cfg.mode = mode.as_ref().map(Mode::label).unwrap_or_default();
+                self.cfg.camera = camera.id.clone();
+                self.event(format!("Ouverture · {}", camera.name));
+                self.capture = Some(Capture::start(
+                    camera,
+                    mode,
+                    self.cfg.auto_controls.unwrap_or(true),
+                    ctx.clone(),
+                ));
+            }
+        }
+        if let Ok(result) = self.receive.try_recv() {
+            self.busy = false;
+            if result.generation == self.generation {
+                if self.before.is_none()
+                    || self
+                        .output
+                        .as_ref()
+                        .is_none_or(|old| !Arc::ptr_eq(&old.original, &result.original))
+                {
+                    self.before = Some(texture(
+                        ctx,
+                        self.before.take(),
+                        "originale",
+                        &result.original,
+                    ));
+                }
+                self.after = Some(texture(ctx, self.after.take(), "améliorée", &result.output));
+                if let Some(error) = &result.gpu_error {
+                    self.adapter = format!("Calcul GPU interrompu · {error}");
+                }
+                if self.burst.is_some() && result.observations <= 1 {
+                    self.samples.clear();
+                    self.samples.push(Arc::clone(&result.original));
+                }
+                self.output = Some(result);
+                self.presented += 1;
+            }
+        }
+        if self.cfg.profile != "hd-ultra" && self.burst.take().is_some() {
+            self.samples.clear();
+        }
+        if self.burst.as_ref().is_some_and(|burst| {
+            let count = self
+                .output
+                .as_ref()
+                .filter(|result| result.generation == self.generation)
+                .map_or(0, |result| result.observations);
+            burst.ready(count, Instant::now())
+        }) {
+            self.finish_ultra_capture();
+        }
+        if self.burst.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        let incoming = self.capture.as_ref().and_then(|capture| {
+            let mut state = capture.mailbox.lock().ok()?;
+            let frame = if self.wanted && !self.frozen && !self.busy && !capture.stopping() {
+                state.latest.take()
+            } else {
+                None
+            };
+            let status = if capture.stopping() {
+                String::new()
+            } else {
+                state.status.clone()
+            };
+            Some((frame, status, state.captured, state.dropped))
+        });
+        if let Some((frame, status, captured, dropped)) = incoming {
+            self.captured = captured;
+            self.dropped = dropped;
+            if self.wanted && !status.is_empty() {
+                if self.using_phone && status.starts_with("Flux actif · Téléphone") {
+                    self.phone_status = Some(status.clone());
+                }
+                self.event(status);
+            }
+            if let Some(frame) = frame {
+                if self.stream != frame.stream {
+                    self.samples.clear();
+                }
+                self.stream = frame.stream;
+                let image = Arc::new(frame.image);
+                if self.burst.is_some() {
+                    let limit = (72 * 1024 * 1024 / image.len().max(1)).min(8);
+                    if limit >= 4 {
+                        if self.samples.len() >= limit {
+                            self.samples.remove(0);
+                        }
+                        self.samples.push(Arc::clone(&image));
+                    }
+                }
+                self.last = Some((image, frame.received));
+                self.pending = true;
+            }
+        }
+        if self.pending && !self.busy {
+            if let Some((source, received)) = &self.last {
+                let still = self.frozen || !self.wanted;
+                let finish_ultra = still && self.cfg.profile == "hd-ultra";
+                let held = self
+                    .held
+                    .as_ref()
+                    .filter(|(image, _)| image.dimensions() == source.dimensions());
+                let work = Work {
+                    generation: self.generation,
+                    samples: if finish_ultra {
+                        self.samples.clone()
+                    } else {
+                        vec![]
+                    },
+                    raw: Arc::clone(source),
+                    source: held.map_or_else(|| Arc::clone(source), |(image, _)| Arc::clone(image)),
+                    settings: self.cfg.filters.clone(),
+                    engine: self.cfg.engine,
+                    still,
+                    capture_ultra: self.burst.is_some(),
+                    finish_ultra,
+                    held_views: held.map_or(0, |(_, views)| *views),
+                    enhance_frozen: self.frozen && self.frozen_enhancement,
+                    stream: self.stream,
+                    received: *received,
+                };
+                match self.send.try_send(work) {
+                    Ok(()) => {
+                        self.busy = true;
+                        self.pending = false;
+                    }
+                    Err(error) => self.notice = error.to_string(),
+                }
+            }
+        }
+        if self.capture.is_some() {
+            let elapsed = self.rate_sample.0.elapsed().as_secs_f64();
+            if elapsed >= 1.0 {
+                let (_, incoming, displayed) = self.rate_sample;
+                self.rates = (
+                    self.captured.saturating_sub(incoming) as f64 / elapsed,
+                    self.presented.saturating_sub(displayed) as f64 / elapsed,
+                );
+                self.rate_sample = (Instant::now(), self.captured, self.presented);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn start_ultra_capture(&mut self) {
+        let target = self
+            .cfg
+            .burst_size
+            .filter(|v| matches!(v, 4 | 8 | 16 | 32))
+            .unwrap_or(8);
+        self.cfg.filters.fusion_frames = target;
+        self.generation = self.generation.wrapping_add(1);
+        self.samples.clear();
+        self.held = None;
+        self.frozen_enhancement = false;
+        self.cfg.comparison = Comparison::Amelioree;
+        if self.wanted && !self.frozen {
+            self.burst = Some(crate::ultra::Burst::new(target, Instant::now()));
+            self.pending = false;
+            self.notice = "Ultra HD · acquisition en cours".into();
+        } else {
+            self.burst = None;
+            self.pending = self.last.is_some();
+            if self.pending {
+                self.notice = "Ultra HD · traitement de l’image".into();
+            }
+        }
+    }
+
+    fn finish_ultra_capture(&mut self) {
+        self.burst = None;
+        let frame = self
+            .output
+            .as_ref()
+            .filter(|result| result.generation == self.generation);
+        let (image, raw, count) = if let Some(frame) = frame {
+            (
+                Arc::clone(&frame.base),
+                Arc::clone(&frame.original),
+                frame.observations.max(1),
+            )
+        } else if let Some((raw, _)) = &self.last {
+            (Arc::clone(raw), Arc::clone(raw), 1)
+        } else {
+            self.samples.clear();
+            self.notice = "Ultra HD · aucune image reçue. Vérifiez la caméra puis relancez.".into();
+            return;
+        };
+        if count <= 1 {
+            self.samples.clear();
+        }
+        self.frozen = true;
+        self.held = Some((image, count));
+        self.last = Some((raw, Instant::now()));
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = true;
+        self.notice = if count == 1 {
+            "Ultra HD · traitement d’une vue".into()
+        } else {
+            format!("Ultra HD · traitement de {count} vues")
+        };
+    }
+
+    fn reset_source(&mut self) {
+        self.frozen_enhancement = false;
+        self.clear_selection();
+        self.burst = None;
+        self.held = None;
+        self.samples.clear();
+        self.text_base = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.last = None;
+        self.output = None;
+        self.before = None;
+        self.after = None;
+        self.pending = false;
+    }
+
+    fn stop(&mut self) {
+        self.burst = None;
+        self.wanted = false;
+        self.phone_status = None;
+        if let Some(capture) = &self.capture {
+            capture.stop();
+        }
+        self.event("Acquisition arrêtée".into());
+    }
+
+    fn capture_start_blocker(&self) -> Option<&'static str> {
+        if self.discovery.is_some() {
+            Some("Recherche des caméras…")
+        } else if self.capture.is_some() {
+            Some("Arrêt de la caméra…")
+        } else if self.cameras.get(self.camera).is_none() {
+            Some("Aucune caméra détectée")
+        } else {
+            None
+        }
+    }
+
+    fn toggle_capture(&mut self) {
+        if self.wanted {
+            self.stop();
+            return;
+        }
+        if self.capture_start_blocker().is_some() {
+            return;
+        }
+        self.begin_source(false);
+    }
+
+    fn begin_source(&mut self, phone: bool) {
+        self.reset_source();
+        self.test = None;
+        self.frozen = false;
+        self.using_phone = phone;
+        self.wanted = true;
+        self.captured = 0;
+        self.dropped = 0;
+        self.rate_sample = (Instant::now(), 0, self.presented);
+        self.rates = (0.0, 0.0);
+        if self.cfg.profile == "hd-ultra" {
+            self.start_ultra_capture();
+        }
+    }
+
+    fn open_test(&mut self, path: PathBuf) {
+        match image::open(&path) {
+            Ok(input) => {
+                self.stop();
+                self.reset_source();
+                self.test = Some(path);
+                self.last = Some((Arc::new(input.into_rgba8()), Instant::now()));
+                self.pending = true;
+                self.frozen = false;
+                self.notice.clear();
+            }
+            Err(error) => self.notice = format!("Image de test · {error}"),
+        }
+    }
+
+    fn set_profile(&mut self, id: &str) {
+        if let Some(settings) = pipeline::profile(id) {
+            let anti_flicker = self.cfg.filters.anti_flicker;
+            self.cfg.filters = settings;
+            self.cfg.filters.anti_flicker = anti_flicker;
+            self.cfg.profile = id.into();
+        }
+    }
+
+    fn fullscreen(&mut self, ctx: &Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        ctx.request_repaint();
+    }
+
+    fn freeze(&mut self) {
+        self.burst = None;
+        self.held = None;
+        self.samples.clear();
+        if let Some(output) = &self.output {
+            if !self.frozen {
+                self.last = Some((Arc::clone(&output.original), Instant::now()));
+                self.generation = self.generation.wrapping_add(1);
+                self.pending = false;
+            }
+            self.frozen = !self.frozen;
+            if !self.frozen {
+                self.return_text_document();
+                if std::mem::take(&mut self.frozen_enhancement) {
+                    self.generation = self.generation.wrapping_add(1);
+                    self.pending = !self.wanted;
+                }
+            }
+            if (self.frozen && self.cfg.profile == "hd-ultra")
+                || neural_model(&self.cfg.filters) != crate::sr::Model::Aucun
+                || restoration_model(&self.cfg.filters) != crate::restoration::Model::Aucun
+            {
+                self.pending = true;
+            }
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &Context) {
+        let pressed = |key| ctx.input(|input| input.key_pressed(key));
+        if pressed(Key::F11) || (self.fullscreen && pressed(Key::Escape)) {
+            self.fullscreen(ctx);
+        }
+        if pressed(Key::F5) {
+            self.set_profile("automatique");
+        }
+        if pressed(Key::F2) {
+            self.toggle_pane(Pane::Source);
+        }
+        if pressed(Key::F3) {
+            self.toggle_pane(Pane::Photo);
+        }
+        if pressed(Key::F4) && self.output.is_some() {
+            self.start_selection();
+        }
+        if pressed(Key::F6) {
+            self.toggle_comparison();
+        }
+        if pressed(Key::F7) {
+            self.projection = !self.projection;
+        }
+        if pressed(Key::F9) {
+            self.toggle_pane(Pane::Advanced);
+        }
+        if pressed(Key::F8) {
+            self.save_capture(false);
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if pressed(Key::Space) {
+            self.freeze();
+        }
+        if ctx.input(|i| i.modifiers.ctrl) {
+            if pressed(Key::Z) {
+                self.annotations.undo();
+            }
+            if pressed(Key::Y) {
+                self.annotations.redo();
+            }
+            if pressed(Key::Num0) {
+                self.cfg.filters.zoom = 1.0;
+            }
+            let scroll = ctx.input(|i| i.raw_scroll_delta.y);
+            if scroll != 0.0 {
+                self.cfg.filters.zoom =
+                    (self.cfg.filters.zoom * (scroll * 0.002).exp()).clamp(1.0, 5.0);
+            }
+        }
+    }
+
+    fn toggle_pane(&mut self, pane: Pane) {
+        self.pane = (self.pane != Some(pane)).then_some(pane);
+        self.last_pane = pane;
+    }
+
+    fn open_local_image(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+            .pick_file()
+        {
+            self.open_test(path);
+        }
+    }
+
+    fn header(&mut self, ctx: &Context) {
+        let collapsed = self.cfg.toolbar_collapsed;
+        let open = ctx.animate_bool_with_time(egui::Id::new("barre-repliable"), !collapsed, 0.18);
+        if header_bar(ctx, collapsed, open, |ui| self.header_controls(ctx, ui)).clicked() {
+            self.cfg.toolbar_collapsed = !collapsed;
+            ctx.request_repaint();
+        }
+    }
+
+    fn header_controls(&mut self, ctx: &Context, ui: &mut egui::Ui) {
+        title_drag(ctx, brand(ui));
+        ui.separator();
+        let can_start = self.capture_start_blocker().is_none();
+        if icons::button(
+            ui,
+            if self.wanted { Icon::Stop } else { Icon::Play },
+            if self.wanted {
+                "Arrêter la caméra"
+            } else {
+                "Démarrer la caméra"
+            },
+            self.wanted || can_start,
+            false,
+        )
+        .clicked()
+        {
+            self.toggle_capture();
+        }
+        if icons::button(
+            ui,
+            Icon::Phone,
+            "Téléphone Android par USB",
+            true,
+            self.pane == Some(Pane::Android) || (self.wanted && self.using_phone),
+        )
+        .clicked()
+        {
+            self.toggle_pane(Pane::Android);
+        }
+        ui.separator();
+        let ready = self.output.is_some();
+        if icons::button(ui, Icon::Camera, "Prendre une photo · F8", ready, false).clicked() {
+            self.save_capture(false);
+        }
+        let mode = QUALITY_MODES
+            .iter()
+            .find(|(id, _, _, _)| *id == self.cfg.profile)
+            .map(|(_, title, _, _)| *title);
+        let ai_hint = mode.map_or_else(
+            || "MandaLens A.I. · F9".to_owned(),
+            |title| format!("MandaLens A.I. · {title} · F9"),
+        );
+        if icons::button(
+            ui,
+            Icon::Ai,
+            &ai_hint,
+            true,
+            self.pane == Some(Pane::Advanced),
+        )
+        .clicked()
+        {
+            self.toggle_pane(Pane::Advanced);
+        }
+        if icons::button(
+            ui,
+            Icon::ImageSettings,
+            "Réglages d’image",
+            true,
+            self.pane == Some(Pane::Image),
+        )
+        .clicked()
+        {
+            self.toggle_pane(Pane::Image);
+        }
+        if icons::button(
+            ui,
+            Icon::Fullscreen,
+            if self.fullscreen {
+                "Quitter le plein écran · F11"
+            } else {
+                "Plein écran · F11"
+            },
+            true,
+            self.fullscreen,
+        )
+        .clicked()
+        {
+            self.fullscreen(ctx);
+        }
+        if let Some(frame) = &self.output {
+            let (label, dot) = if self.frozen {
+                ("Figée", Color32::from_rgb(241, 189, 112))
+            } else if self.status.contains("Reconnexion") {
+                ("Reconnexion", Color32::from_rgb(241, 189, 112))
+            } else if self.wanted {
+                ("Direct", Color32::from_rgb(78, 225, 179))
+            } else {
+                ("Image", icons::ACCENT)
+            };
+            let (w, h) = frame.original.dimensions();
+            connection_badge(ui, label, &format!("{w} × {h}"), dot);
+        }
+        let free = ui.available_rect_before_wrap();
+        if free.width() >= 4.0 && free.height() > 0.0 {
+            let drag = ui.interact(
+                free,
+                ui.id().with("déplacement-fenêtre"),
+                egui::Sense::click_and_drag(),
+            );
+            title_drag(ctx, drag);
+        }
+    }
+
+    fn toggle_comparison(&mut self) {
+        self.selecting = false;
+        self.cfg.comparison = if self.cfg.comparison == Comparison::Amelioree {
+            Comparison::Separateur
+        } else {
+            Comparison::Amelioree
+        };
+    }
+
+    fn annotation_controls(&mut self, ctx: &Context) {
+        if self.annotations.enabled {
+            annotation_column(ctx, self.cfg.toolbar_collapsed, |ui| {
+                self.annotations.toolbar(ui);
+            });
+        }
+    }
+
+    fn window_controls(ctx: &Context, ui: &mut egui::Ui) {
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        for (symbol, label, command) in [
+            ("×", "Fermer", egui::ViewportCommand::Close),
+            (
+                if maximized { "❐" } else { "□" },
+                if maximized { "Restaurer" } else { "Agrandir" },
+                egui::ViewportCommand::Maximized(!maximized),
+            ),
+            ("−", "Réduire", egui::ViewportCommand::Minimized(true)),
+        ] {
+            if ui
+                .add_sized(
+                    [30.0, 32.0],
+                    egui::Button::new(egui::RichText::new(symbol).size(17.0)),
+                )
+                .on_hover_text(label)
+                .clicked()
+            {
+                ctx.send_viewport_cmd(command);
+            }
+        }
+    }
+
+    fn toast(&self, ctx: &Context) {
+        let id = egui::Id::new("notification");
+        let now = ctx.input(|i| i.time);
+        let elapsed = ctx.data_mut(|data| {
+            let (last, start) = data.get_temp_mut_or_insert_with(id, || (String::new(), now));
+            if *last != self.notice {
+                last.clone_from(&self.notice);
+                *start = now;
+            }
+            now - *start
+        });
+        if self.notice.is_empty() || elapsed >= 3.0 {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_secs_f64(3.0 - elapsed));
+        egui::Area::new(id)
+            .anchor(egui::Align2::LEFT_BOTTOM, [14.0, -14.0])
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                chrome(ctx, 10, 6).corner_radius(7).show(ui, |ui| {
+                    ui.set_max_width((ctx.screen_rect().width() - 40.0).min(470.0));
+                    ui.label(&self.notice);
+                });
+            });
+    }
+
+    fn tools_sidebar(&mut self, ctx: &Context) {
+        let collapsed = self.cfg.rail_collapsed;
+        tools_column(ctx, |ui| {
+            chrome(ctx, 4, 5)
+                .fill(backdrop_panel_fill(ctx))
+                .corner_radius(19)
+                .show(ui, |ui| {
+                    ui.set_width(40.0);
+                    ui.vertical_centered(|ui| {
+                        use std::f32::consts::FRAC_PI_2;
+                        let (angle, label) = if collapsed {
+                            (FRAC_PI_2, "Afficher les outils")
+                        } else {
+                            (-FRAC_PI_2, "Replier les outils")
+                        };
+                        if icons::chevron(ui, angle, label).clicked() {
+                            self.cfg.rail_collapsed = !collapsed;
+                        }
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let max_height = (ui.available_height() - 126.0).max(24.0);
+                        let mut state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ctx,
+                                ui.id().with("outils-repliables"),
+                                !collapsed,
+                            );
+                        state.set_open(!self.cfg.rail_collapsed);
+                        state.show_body_unindented(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(max_height)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| self.tools_actions(ui));
+                            ui.separator();
+                            zoom_control(ui, &mut self.cfg.filters.zoom, self.output.is_some());
+                        });
+                    });
+                });
+        });
+    }
+
+    fn tools_actions(&mut self, ui: &mut egui::Ui) {
+        let ready = self.output.is_some();
+        for (icon, label, enabled, selected) in [
+            (
+                Icon::Screen,
+                "Caméra et résolution · F2",
+                true,
+                self.pane == Some(Pane::Source),
+            ),
+            (Icon::Folder, "Ouvrir une image", true, false),
+            (
+                Icon::PhotoOptions,
+                "Options photo · F3",
+                true,
+                self.pane == Some(Pane::Photo),
+            ),
+            (Icon::Crop, "Capturer une zone · F4", ready, self.selecting),
+            (
+                Icon::Pause,
+                if self.frozen {
+                    "Reprendre le direct"
+                } else {
+                    "Figer l’image"
+                },
+                ready,
+                self.frozen,
+            ),
+            (Icon::Rotate, "Tourner l’image de 90°", ready, false),
+            (
+                Icon::Compare,
+                "Comparer à l’original · F6",
+                ready,
+                self.cfg.comparison != Comparison::Amelioree,
+            ),
+            (Icon::Pen, "Annoter", ready, self.annotations.enabled),
+        ] {
+            if matches!(icon, Icon::Crop) {
+                ui.separator();
+            }
+            if icons::button(ui, icon, label, enabled, selected).clicked() {
+                match icon {
+                    Icon::Screen => self.toggle_pane(Pane::Source),
+                    Icon::Folder => self.open_local_image(),
+                    Icon::PhotoOptions => self.toggle_pane(Pane::Photo),
+                    Icon::Crop => self.start_selection(),
+                    Icon::Pause => self.freeze(),
+                    Icon::Rotate => {
+                        let angle = self.cfg.filters.rotation_angle();
+                        self.cfg.filters.set_rotation_angle(angle + 90);
+                        self.clear_selection();
+                    }
+                    Icon::Compare => self.toggle_comparison(),
+                    Icon::Pen => {
+                        self.selecting = false;
+                        self.annotations.enabled = !self.annotations.enabled;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if matches!(icon, Icon::Pause) {
+                self.frozen_enhancement_button(ui);
+            }
+        }
+    }
+
+    fn frozen_enhancement_button(&mut self, ui: &mut egui::Ui) {
+        let available = self.frozen && self.output.is_some();
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            ui.id().with("amélioration-image-figée"),
+            false,
+        );
+        state.set_open(available);
+        state.show_body_unindented(ui, |ui| {
+            let label = if self.frozen_enhancement {
+                "Retirer l’amélioration"
+            } else {
+                "Améliorer l’image figée · Netteté et blancs"
+            };
+            if icons::button(ui, Icon::Engine, label, available, self.frozen_enhancement).clicked()
+            {
+                self.frozen_enhancement = !self.frozen_enhancement;
+                self.cfg.comparison = Comparison::Amelioree;
+                self.generation = self.generation.wrapping_add(1);
+                self.pending = true;
+            }
+        });
+    }
+
+    fn sidebar(&mut self, ctx: &Context) {
+        let open = self.pane.is_some();
+        let progress = ctx.animate_bool_with_time_and_easing(
+            egui::Id::new("tiroir-visibilite"),
+            open,
+            0.24,
+            |t| t * t * (3.0 - 2.0 * t),
+        );
+        if progress <= 0.0 {
+            return;
+        }
+        let mut workspace = ctx.available_rect();
+        if self.cfg.toolbar_collapsed {
+            workspace.min.y = (workspace.top() + COMPACT_COMMAND_HEIGHT).min(workspace.bottom());
+        }
+        let width = 362.0_f32.min(workspace.width() * 0.72);
+        let height = workspace.height();
+        let position = Pos2::new(workspace.right() - width * progress, workspace.top());
+        egui::Area::new(egui::Id::new("tiroir-photo-source"))
+            .fixed_pos(position)
+            .constrain(false)
+            .order(egui::Order::Foreground)
+            .interactable(open)
+            .default_size(egui::vec2(width, height))
+            .show(ctx, |ui| {
+                ui.set_clip_rect(workspace);
+                let frame = chrome(ctx, 17, 15)
+                    .corner_radius(16)
+                    .shadow(egui::epaint::Shadow {
+                        offset: [-5, 5],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(145),
+                    });
+                frame.show(ui, |ui| {
+                    ui.set_width(width - 36.0);
+                    ui.set_min_height(height - 32.0);
+                    self.drawer_contents(ctx, ui, (height - 80.0).max(24.0));
+                });
+            });
+    }
+
+    fn drawer_contents(&mut self, ctx: &Context, ui: &mut egui::Ui, height: f32) {
+        ui.horizontal(|ui| {
+            icons::emblem(
+                ui,
+                match self.last_pane {
+                    Pane::Source => Icon::Screen,
+                    Pane::Android => Icon::Phone,
+                    Pane::Photo => Icon::Camera,
+                    Pane::Image => Icon::ImageSettings,
+                    Pane::Advanced => Icon::Ai,
+                },
+            );
+            ui.heading(match self.last_pane {
+                Pane::Source => "Source vidéo",
+                Pane::Android => "Téléphone Android",
+                Pane::Photo => "Prise de photo",
+                Pane::Image => "Réglages",
+                Pane::Advanced => "MandaLens A.I.",
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::chevron(
+                    ui,
+                    std::f32::consts::FRAC_PI_2,
+                    "Replier le panneau · Échap",
+                )
+                .clicked()
+                {
+                    self.pane = None;
+                }
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().max_height(height).id_salt(match self.last_pane {
+                    Pane::Source => "source", Pane::Android => "android", Pane::Photo => "photo", Pane::Image => "image", Pane::Advanced => "engine",
+                }).show(ui, |ui| {
+                    match self.last_pane {
+                        Pane::Source => { self.source_options(ctx, ui); return; }
+                        Pane::Android => { self.android_options(ui); return; }
+                        Pane::Photo => { self.photo_options(ui); return; }
+                        Pane::Advanced => { self.quality_panel(ui); return; }
+                        Pane::Image => {}
+                    }
+                    ui.add_space(6.0);
+                    let tab_id = ui.id().with("type-de-réglages");
+                    let mut image_tab = ui.data(|data| data.get_temp::<bool>(tab_id).unwrap_or(false));
+                    ui.horizontal(|ui| {
+                        let presets = icons::named_button(ui, Icon::Document, "Profils").selected(!image_tab);
+                        if ui.add(presets).clicked() { image_tab = false; }
+                        let adjustments = icons::named_button(ui, Icon::Sliders, "Ajustements").selected(image_tab);
+                        if ui.add(adjustments).clicked() { image_tab = true; }
+                    });
+                    ui.data_mut(|data| data.insert_temp(tab_id, image_tab));
+                    ui.separator();
+                    if !image_tab {
+                        self.profile_options(ui);
+                        return;
+                    }
+                    choices(ui,"mode-affichage",&mut self.cfg.comparison,[
+                        (Comparison::Amelioree,"Image améliorée"), (Comparison::Originale,"Image originale"),
+                        (Comparison::Juxtaposee,"Côte à côte"), (Comparison::Separateur,"Séparateur")
+                    ]);
+                    slider(ui,&mut self.cfg.filters.zoom,1.0..=5.0,"Zoom");
+                    if ui.button("Réinitialiser les filtres").clicked() { self.set_profile("original"); }
+                    let s = &mut self.cfg.filters;
+                    slider(ui, &mut s.brightness, -0.6..=0.65, "Luminosité");
+                    slider(ui, &mut s.highlight_recovery, 0.0..=1.0, "Hautes lumières");
+                    slider(ui, &mut s.contrast, 0.45..=2.1, "Contraste");
+                    slider(ui, &mut s.sharpen, 0.0..=2.0, "Netteté");
+                    slider(ui, &mut s.shadows, 0.0..=1.0, "Suppression des ombres");
+                    slider(ui, &mut s.clahe, 0.0..=1.0, "Contraste local");
+                    slider(ui, &mut s.gamma, 0.4..=2.6, "Gamma");
+                    choices(
+                        ui,
+                        "bruit",
+                        &mut s.noise,
+                        [
+                            (Noise::Aucun, "Sans réduction du bruit"),
+                            (Noise::Median, "Médian"),
+                            (Noise::Gaussien, "Gaussien"),
+                            (Noise::Bilateral, "Bilatéral"),
+                        ],
+                    );
+                    ui.checkbox(&mut s.automatic, "Optimisation continue");
+                    ui.add_enabled_ui(s.automatic || s.levels || s.white_balance, |ui| {
+                        ui.checkbox(&mut s.locked, "Verrouiller les réglages automatiques");
+                    });
+                    ui.collapsing("Réglages experts", |ui| {
+                        ui.checkbox(&mut s.levels, "Niveaux automatiques");
+                        ui.checkbox(&mut s.white_balance, "Balance des blancs automatique");
+                        slider(ui, &mut s.temperature, -1.0..=1.0, "Température");
+                        slider(ui, &mut s.tint, -1.0..=1.0, "Teinte");
+                        slider(ui, &mut s.saturation, 0.0..=2.0, "Saturation");
+                        ui.checkbox(&mut s.grayscale, "Niveaux de gris");
+                        ui.checkbox(&mut s.invert, "Inverser les couleurs");
+                        slider(ui, &mut s.clip, 1.0..=8.0, "Limite CLAHE");
+                        ui.add(egui::Slider::new(&mut s.tile, 16..=256).text("Taille des régions"));
+                        slider(ui, &mut s.radius, 0.4..=5.0, "Rayon de netteté");
+                        slider(ui, &mut s.edge, 0.0..=16.0, "Seuil de netteté");
+                        choices(
+                            ui,
+                            "seuil",
+                            &mut s.threshold,
+                            [
+                                (Threshold::Aucun, "Sans seuillage"),
+                                (Threshold::Moyenne, "Moyenne locale"),
+                                (Threshold::Gaussien, "Gaussien adaptatif"),
+                                (Threshold::Sauvola, "Sauvola"),
+                                (Threshold::Otsu, "Otsu"),
+                                (Threshold::Bradley, "Bradley-Roth"),
+                                (Threshold::Niblack, "Niblack"),
+                            ],
+                        );
+                        ui.add(egui::Slider::new(&mut s.window, 3..=151).text("Fenêtre locale"));
+                        slider(ui, &mut s.sensitivity, 0.0..=28.0, "Sensibilité");
+                        slider(ui, &mut s.binary_mix, 0.0..=1.0, "Mélange du seuillage");
+                        choices(
+                            ui,
+                            "agrandissement",
+                            &mut s.upscale,
+                            [
+                                (1.0, "Taille native"),
+                                (1.5, "×1,5"),
+                                (2.0, "×2"),
+                                (4.0, "×4"),
+                            ],
+                        );
+                        ui.checkbox(&mut s.lanczos, "Interpolation Lanczos");
+                    });
+                    ui.collapsing("Perspective", |ui| {
+                    let s = &mut self.cfg.filters;
+                    ui.checkbox(&mut s.perspective,"Redresser la feuille");
+                    if ui.add_enabled(self.last.is_some(),egui::Button::new("Détecter les coins et les verrouiller"))
+                        .on_hover_text("Cherche une feuille claire sur un fond plus sombre. Les coins restent fixes après la détection.").clicked() {
+                        if let Some(corners) = self.last.as_ref().and_then(|(input,_)|crate::perspective::detect(input)) {
+                            s.corners = corners;
+                            s.perspective = true;
+                        } else { self.notice = "Aucun contour de feuille suffisamment net".into(); }
+                    }
+                    for (i,name) in ["Haut gauche","Haut droit","Bas droit","Bas gauche"].into_iter().enumerate() {
+                        ui.label(name);
+                        slider(ui,&mut s.corners[i][0],0.0..=1.0,"Horizontal");
+                        slider(ui,&mut s.corners[i][1],0.0..=1.0,"Vertical");
+                    }
+                    if !crate::perspective::valid(s.corners) { ui.label("Les coins doivent former un quadrilatère convexe."); }
+                    if ui.button("Réinitialiser les coins").clicked() { s.corners = crate::perspective::FRAME; }
+                });
+                });
+    }
+
+    fn profile_options(&mut self, ui: &mut egui::Ui) {
+        self.profile_rows(
+            ui,
+            &[
+                ("original", Icon::Compare),
+                ("crayon", Icon::Pen),
+                ("imprime", Icon::TextWord),
+            ],
+        );
+        ui.add_space(8.0);
+        ui.collapsing("Autres profils", |ui| {
+            ui.label("Documents");
+            self.profile_rows(
+                ui,
+                &[
+                    ("copie", Icon::Document),
+                    ("manuel", Icon::Document),
+                    ("noir-et-blanc", Icon::Compare),
+                    ("mandapaper", Icon::TextWord),
+                ],
+            );
+            ui.label("Éclairage et détail");
+            self.profile_rows(
+                ui,
+                &[
+                    ("automatique", Icon::Engine),
+                    ("faible-luminosite", Icon::Live),
+                    ("eclairage-difficile", Icon::Sliders),
+                    ("accessibilite", Icon::Resolution),
+                ],
+            );
+            ui.label("Activités");
+            self.profile_rows(ui, &[("geometrie", Icon::Crop), ("sciences", Icon::Camera)]);
+        });
+        ui.collapsing("Mes profils", |ui| self.custom(ui));
+    }
+
+    fn profile_rows(&mut self, ui: &mut egui::Ui, rows: &[(&str, Icon)]) {
+        for &(id, icon) in rows {
+            if let Some((_, name)) = pipeline::PROFILES.iter().find(|(key, _)| *key == id) {
+                if tool_row(ui, icon, name, true, self.cfg.profile == id).clicked() {
+                    self.set_profile(id);
+                }
+            }
+        }
+    }
+
+    fn quality_panel(&mut self, ui: &mut egui::Ui) {
+        for (id, title, caption, icon) in QUALITY_MODES {
+            let response = icons::mode_card(ui, icon, title, caption, self.cfg.profile == id);
+            if response.clicked() {
+                self.return_text_document();
+                self.held = None;
+                self.samples.clear();
+                self.burst = None;
+                self.generation = self.generation.wrapping_add(1);
+                change_quality_profile(&mut self.cfg, id);
+                self.frozen_enhancement = false;
+                match self.cfg.profile.as_str() {
+                    "hd-ultra" => self.start_ultra_capture(),
+                    "original" => {
+                        if self.notice.starts_with("Ultra HD ·") {
+                            self.notice.clear();
+                        }
+                        self.pending = self.last.is_some();
+                    }
+                    _ => {
+                        self.frozen = false;
+                        self.pending = self.last.is_some();
+                    }
+                }
+            }
+            ui.add_space(4.);
+        }
+        ui.add_space(9.0);
+        percent_slider(
+            ui,
+            &mut self.cfg.filters.intensity,
+            0..=100,
+            "Intensité de l’amélioration",
+        );
+        if self.cfg.profile == "hd-paper" {
+            ui.collapsing("Type de copie", |ui| {
+                let f = &mut self.cfg.filters;
+                let old = f.paper_style;
+                choices(
+                    ui,
+                    "type-copie",
+                    &mut f.paper_style,
+                    [
+                        (0, "Cahier"),
+                        (1, "Contrôle"),
+                        (2, "Mathématiques"),
+                        (3, "Lecture maximale"),
+                    ],
+                );
+                if old != f.paper_style {
+                    let (grid, frames, sharp) = match f.paper_style {
+                        1 => (0, 4, 0.18),
+                        2 => (30, 8, 0.),
+                        3 => (15, 16, 0.20),
+                        _ => (20, 4, 0.),
+                    };
+                    f.grid_strength = grid;
+                    f.fusion_frames = frames;
+                    f.sharpen = sharp;
+                }
+                percent_slider(ui, &mut f.grid_strength, 0..=100, "Visibilité des carreaux");
+            });
+        }
+        if self.cfg.profile == "hd-ultra" {
+            let mut n = self
+                .cfg
+                .burst_size
+                .filter(|v| matches!(v, 4 | 8 | 16 | 32))
+                .unwrap_or(8);
+            choices(
+                ui,
+                "serie-uhd",
+                &mut n,
+                [
+                    (4, "Rapide · 4 vues"),
+                    (8, "Haute qualité · 8 vues"),
+                    (16, "Haute qualité · 16 vues"),
+                    (32, "Qualité maximale · 32 vues"),
+                ],
+            );
+            self.cfg.burst_size = Some(n);
+            if let Some(burst) = &mut self.burst {
+                burst.target = n;
+                self.cfg.filters.fusion_frames = n;
+                let count = self
+                    .output
+                    .as_ref()
+                    .filter(|output| output.generation == self.generation)
+                    .map_or(0, |output| output.observations);
+                ui.label(format!("Acquisition · {count} / {n} vues stables"));
+                if ui.button("Annuler la série").clicked() {
+                    self.burst = None;
+                    self.samples.clear();
+                    self.cfg.filters.fusion_frames = 0;
+                }
+            } else if (self.frozen || self.test.is_some() || !self.wanted) && self.last.is_some() {
+                if self.pending || self.busy {
+                    ui.label("Traitement Ultra HD en cours…");
+                } else if let Some(frame) = &self.output {
+                    let (w, h) = frame.output.dimensions();
+                    let count = frame.observations;
+                    let noun = if count == 1 { "vue" } else { "vues" };
+                    ui.strong(format!("{w} × {h} · {count} {noun}"));
+                    if let Some(message) = &frame.model {
+                        ui.small(message);
+                    }
+                }
+                if self.wanted && ui.button("Nouvelle série").clicked() {
+                    self.frozen = false;
+                    self.start_ultra_capture();
+                }
+            } else if self.wanted {
+                if ui.button("Lancer Ultra HD").clicked() {
+                    self.start_ultra_capture();
+                }
+            } else {
+                ui.small("Démarrez la caméra ou ouvrez une image.");
+            }
+        }
+        ui.collapsing("Ajuster l’image", |ui| {
+            let f = &mut self.cfg.filters;
+            percent_slider(ui, &mut f.brightness, -0.4..=0.45, "Lumière");
+            percent_slider(ui, &mut f.shadows, 0.0..=1.0, "Réduction des ombres");
+            let label = if f.student_paper {
+                "Netteté de l’écriture"
+            } else {
+                "Netteté"
+            };
+            percent_slider(ui, &mut f.sharpen, 0.0..=0.6, label);
+        });
+        let compare = icons::named_button(ui, Icon::Compare, "Comparer avec l’original")
+            .selected(self.cfg.comparison != Comparison::Amelioree);
+        if ui.add(compare).clicked() {
+            self.toggle_comparison();
+        }
+        ui.collapsing("Expert", |ui| self.advanced_options(ui));
+    }
+
+    fn advanced_options(&mut self, ui: &mut egui::Ui) {
+        use crate::{restoration::Model as Restore, sr::Model as SuperResolution};
+        let mut restore = self.cfg.filters.restoration;
+        let mut large = self.cfg.filters.neural_model;
+        if self.cfg.filters.neural && large == SuperResolution::Aucun {
+            large = SuperResolution::Fsrcnn;
+        }
+        let choice_before = (restore, large);
+        ui.add_space(10.0);
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(13)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    icons::emblem(
+                        ui,
+                        if restore.is_text() {
+                            Icon::TextWord
+                        } else {
+                            Icon::Document
+                        },
+                    );
+                    ui.label(egui::RichText::new("Restaurer l’image").size(16.0).strong());
+                });
+                ui.add_space(3.0);
+                choices(
+                    ui,
+                    "restaurer-simple",
+                    &mut restore,
+                    [
+                        (Restore::Aucun, "Sans restauration"),
+                        (Restore::NafNet, "Enlever le bruit"),
+                        (Restore::NafDeblur, "Enlever le flou"),
+                        (Restore::FseNet, "Éclaircir le papier"),
+                        (Restore::FastDvdNet, "Nettoyer la vidéo"),
+                        (Restore::TextGestalt, "Rendre un mot plus lisible"),
+                        (Restore::Tsrn, "Rendre un mot plus lisible · TSRN"),
+                    ],
+                );
+            });
+        ui.add_space(8.0);
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(13)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    icons::emblem(ui, Icon::Resolution);
+                    ui.label(
+                        egui::RichText::new("Augmenter la résolution")
+                            .size(16.0)
+                            .strong(),
+                    );
+                });
+                ui.add_space(3.0);
+                choices(
+                    ui,
+                    "resolution-simple",
+                    &mut large,
+                    [
+                        (SuperResolution::Aucun, "Taille d’origine"),
+                        (SuperResolution::Fsrcnn, "Deux fois plus grande · IA"),
+                        (SuperResolution::Espcn, "Trois fois plus grande · IA"),
+                        (SuperResolution::RealEsrgan, "Quatre fois plus grande · IA"),
+                    ],
+                );
+            });
+        if (restore, large) != choice_before {
+            if restore == Restore::FastDvdNet && large != SuperResolution::Aucun {
+                if choice_before.0 != Restore::FastDvdNet {
+                    large = SuperResolution::Aucun;
+                } else {
+                    restore = Restore::NafNet;
+                }
+            }
+            self.set_simple_image_options(restore, large);
+        }
+        if restore != Restore::Aucun && !restore.installed() {
+            ui.label(
+                "Modèle absent. Lance MandaLens depuis le dossier du ZIP entièrement décompressé.",
+            );
+        }
+        ui.add_space(10.0);
+        let width = ui.available_width();
+        let idle = !self.busy || (self.wanted && !self.frozen);
+        let both_default = restore == Restore::Aucun && large == SuperResolution::Aucun;
+        if self.last.is_none() {
+            if ui
+                .add_sized([width, 37.0], primary("Ouvrir une image"))
+                .clicked()
+            {
+                self.open_local_image();
+            }
+        } else {
+            let label = if restore.is_text() {
+                "Choisir le mot à lire"
+            } else if both_default {
+                "Restaurer et agrandir"
+            } else if self.wanted && !self.frozen && restore != Restore::FastDvdNet {
+                "Figer et appliquer"
+            } else {
+                "Appliquer"
+            };
+            let clicked = ui
+                .add_enabled_ui(idle, |ui| {
+                    ui.add_sized([width, 37.0], primary(label)).clicked()
+                })
+                .inner;
+            if clicked {
+                if both_default {
+                    self.set_simple_image_options(Restore::NafNet, SuperResolution::Fsrcnn);
+                } else {
+                    self.set_simple_image_options(restore, large);
+                }
+                self.apply_simple_image();
+            }
+            let copy = ui
+                .add_enabled_ui(idle, |ui| {
+                    ui.add_sized([width, 32.0], egui::Button::new("Copie d’élève"))
+                        .clicked()
+                })
+                .inner;
+            if copy {
+                self.apply_student_paper();
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.text_base.is_some() && ui.button("Retour au document").clicked() {
+                self.return_text_document();
+            }
+            if self.frozen && self.wanted && ui.button("Reprendre le direct").clicked() {
+                self.freeze();
+            }
+            if self.after.is_some() {
+                let original = self.cfg.comparison == Comparison::Originale;
+                if ui
+                    .selectable_label(
+                        original,
+                        if original {
+                            "Voir le résultat"
+                        } else {
+                            "Voir l’original"
+                        },
+                    )
+                    .clicked()
+                {
+                    self.cfg.comparison = if original {
+                        Comparison::Amelioree
+                    } else {
+                        Comparison::Originale
+                    };
+                }
+            }
+        });
+        if let Some(result) = &self.output {
+            ui.add_space(4.0);
+            if (self.busy || self.pending)
+                && (!self.wanted || self.frozen)
+                && (restore != Restore::Aucun || large != SuperResolution::Aucun)
+            {
+                ui.label("Calcul en cours…");
+            } else {
+                let (w, h) = result.original.dimensions();
+                let (out_w, out_h) = result.output.dimensions();
+                if result.restored {
+                    ui.colored_label(icons::ACCENT, "Restauration IA appliquée");
+                }
+                if result.student_paper {
+                    ui.colored_label(
+                        icons::ACCENT,
+                        "Papier éclairci · carreaux et traits préservés",
+                    );
+                }
+                if result.upscaled {
+                    ui.colored_label(
+                        icons::ACCENT,
+                        format!("Agrandissement IA · {w} × {h} → {out_w} × {out_h}"),
+                    );
+                } else {
+                    ui.label(format!("Image affichée · {out_w} × {out_h}"));
+                }
+                if let Some(status) = &result.model {
+                    ui.label(egui::RichText::new(status).small().weak());
+                }
+            }
+        }
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new("Réglages avancés")
+            .id_salt("image-expert-v14")
+            .show(ui, |ui| {
+                self.expert_options(ui);
+            });
+    }
+
+    fn set_simple_image_options(
+        &mut self,
+        restore: crate::restoration::Model,
+        large: crate::sr::Model,
+    ) {
+        let settings = &mut self.cfg.filters;
+        settings.restoration = restore;
+        settings.student_paper = restore == crate::restoration::Model::FseNet;
+        settings.neural_model = large;
+        settings.neural = false;
+        if restore != crate::restoration::Model::Aucun || large != crate::sr::Model::Aucun {
+            settings.engine_mode = crate::engine::Mode::Manuel;
+            settings.threshold = Threshold::Aucun;
+        }
+        if large != crate::sr::Model::Aucun {
+            settings.upscale = 1.0;
+            settings.output_height = 0;
+        }
+        self.cfg.profile.clear();
+    }
+
+    fn apply_student_paper(&mut self) {
+        use crate::restoration::Model;
+        self.return_text_document();
+        let old = &self.cfg.filters;
+        self.cfg.filters = Settings {
+            student_paper: true,
+            restoration: if Model::FseNet.installed() {
+                Model::FseNet
+            } else {
+                Model::Aucun
+            },
+            sharpen: 0.25,
+            anti_flicker: old.anti_flicker,
+            rotation: old.rotation,
+            rotation_degrees: old.rotation_degrees,
+            perspective: old.perspective,
+            corners: old.corners,
+            zoom: old.zoom,
+            ..Settings::default()
+        };
+        self.cfg.profile = "copie-lisible".into();
+        self.apply_simple_image();
+    }
+
+    fn apply_simple_image(&mut self) {
+        let restore = restoration_model(&self.cfg.filters);
+        if restore.is_text() && self.output.is_some() {
+            self.start_text_region();
+            return;
+        }
+        self.cfg.comparison = Comparison::Amelioree;
+        if self.wanted && !self.frozen && restore != crate::restoration::Model::FastDvdNet {
+            self.freeze();
+        }
+        self.pending = self.last.is_some();
+    }
+    fn expert_options(&mut self, ui: &mut egui::Ui) {
+        use crate::engine::Mode;
+        let settings = &mut self.cfg.filters;
+        ui.label("Ajustement automatique");
+        choices(
+            ui,
+            "engine-auto",
+            &mut settings.engine_mode,
+            [
+                (Mode::Manuel, "Manuel"),
+                (Mode::Eco, "Éco"),
+                (Mode::Equilibre, "Équilibré"),
+                (Mode::Qualite, "Qualité"),
+                (Mode::Fidelite, "Fidélité pédagogique"),
+            ],
+        );
+        ui.horizontal(|ui| {
+            icons::emblem(ui, Icon::Fusion);
+            ui.label("Stabiliser le bruit en vidéo");
+        });
+        slider(ui, &mut settings.temporal, 0.0..=1.0, "Intensité");
+        ui.separator();
+        use crate::restoration::Model as Restore;
+        ui.add_enabled_ui(settings.engine_mode != Mode::Fidelite, |ui| {
+            ui.label("Restauration neuronale");
+            choices(
+                ui,
+                "restoration",
+                &mut settings.restoration,
+                [
+                    (Restore::Aucun, Restore::Aucun.name()),
+                    (Restore::NafNet, Restore::NafNet.name()),
+                    (Restore::NafDeblur, Restore::NafDeblur.name()),
+                    (Restore::FastDvdNet, Restore::FastDvdNet.name()),
+                    (Restore::FseNet, Restore::FseNet.name()),
+                    (Restore::Tsrn, Restore::Tsrn.name()),
+                    (Restore::TextGestalt, Restore::TextGestalt.name()),
+                ],
+            );
+            if settings.restoration != Restore::Aucun && !settings.restoration.installed() {
+                ui.label("Graphe absent du dossier neural. Voir le guide des modèles.");
+            }
+        });
+        ui.separator();
+        ui.label("Taille de l’image enregistrée");
+        let old_size = settings.output_height;
+        choices(
+            ui,
+            "output-resolution",
+            &mut settings.output_height,
+            [
+                (0, "Taille actuelle"),
+                (1080, "1080p"),
+                (1440, "1440p"),
+                (2160, "2160p / UHD"),
+            ],
+        );
+        if settings.output_height != old_size && settings.output_height != 0 {
+            settings.neural = false;
+            settings.neural_model = crate::sr::Model::Aucun;
+        }
+        ui.label("Agrandissement par IA");
+        ui.add_enabled_ui(settings.engine_mode != Mode::Fidelite, |ui| {
+            let mut model = neural_model(settings);
+            let previous = model;
+            choices(
+                ui,
+                "neural-model",
+                &mut model,
+                [
+                    (crate::sr::Model::Aucun, crate::sr::Model::Aucun.name()),
+                    (crate::sr::Model::Fsrcnn, crate::sr::Model::Fsrcnn.name()),
+                    (crate::sr::Model::Espcn, crate::sr::Model::Espcn.name()),
+                    (
+                        crate::sr::Model::RealEsrgan,
+                        crate::sr::Model::RealEsrgan.name(),
+                    ),
+                ],
+            );
+            if model != previous {
+                settings.neural = false;
+                settings.neural_model = model;
+                if model != crate::sr::Model::Aucun {
+                    settings.output_height = 0;
+                    settings.threshold = Threshold::Aucun;
+                    settings.upscale = 1.0;
+                }
+            }
+            if matches!(model, crate::sr::Model::Fsrcnn | crate::sr::Model::Espcn) {
+                ui.checkbox(&mut settings.neural_live, "Essayer en direct");
+                ui.label(format!(
+                    "CPU · {} pixels max. en direct · plafond GPU supérieur",
+                    model.pixel_limit(false)
+                ));
+            } else if model == crate::sr::Model::RealEsrgan {
+                ui.label(if crate::realesrgan::available() {
+                    "Vulkan · image figée ou locale"
+                } else {
+                    "Pack Vulkan absent · placer la version officielle dans models/realesrgan"
+                });
+            }
+        });
+        if restoration_model(&self.cfg.filters).is_text()
+            && self.output.is_some()
+            && ui.button("Restaurer une zone de texte").clicked()
+        {
+            self.start_text_region();
+        }
+        if self.text_base.is_some() && ui.button("Retour au document").clicked() {
+            self.return_text_document();
+        }
+        if let Some(output) = &self.output {
+            ui.separator();
+            let a = output.analysis;
+            ui.label(format!(
+                "Luminance {} · dynamique {}–{}",
+                a.mean, a.low, a.high
+            ));
+            ui.label(format!(
+                "Écrêtage {:.1} % · gradient moyen {:.1} · bruit estimé {:.2}",
+                a.clipped * 100.0,
+                a.detail,
+                a.noise
+            ));
+            ui.label(format!(
+                "Traitement {:.1} ms",
+                output.time.as_secs_f64() * 1000.0
+            ));
+            if let Some(model) = &output.model {
+                ui.label(model);
+            }
+        }
+    }
+
+    fn start_text_region(&mut self) {
+        if self.wanted && !self.frozen {
+            self.freeze();
+        }
+        self.clear_selection();
+        self.selecting = true;
+        self.selecting_text = true;
+        self.annotations.enabled = false;
+        self.cfg.comparison = Comparison::Originale;
+        self.pane = None;
+        self.notice = "Trace une zone serrée autour d’un mot".into();
+    }
+
+    fn restore_text_region(&mut self) {
+        let (Some(rect), Some(frame)) = (self.selection, self.output.as_ref()) else {
+            return;
+        };
+        let (w, h) = frame.original.dimensions();
+        let x = (rect.min.x * w as f32).floor() as u32;
+        let y = (rect.min.y * h as f32).floor() as u32;
+        let width = ((rect.max.x * w as f32).ceil() as u32)
+            .min(w)
+            .saturating_sub(x);
+        let height = ((rect.max.y * h as f32).ceil() as u32)
+            .min(h)
+            .saturating_sub(y);
+        if height < 4 || width < height.saturating_mul(2) {
+            self.notice = "Sélectionne un mot horizontal".into();
+            self.cfg.comparison = Comparison::Amelioree;
+            return;
+        }
+        let crop = image::imageops::crop_imm(&*frame.original, x, y, width, height).to_image();
+        if self.text_base.is_none() {
+            self.text_base = Some(Arc::clone(&frame.original));
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.last = Some((Arc::new(crop), Instant::now()));
+        self.pending = true;
+        self.cfg.comparison = Comparison::Amelioree;
+        self.pane = Some(Pane::Advanced);
+        self.last_pane = Pane::Advanced;
+    }
+
+    fn return_text_document(&mut self) {
+        if let Some(source) = self.text_base.take() {
+            self.generation = self.generation.wrapping_add(1);
+            self.last = Some((source, Instant::now()));
+            self.pending = true;
+        }
+    }
+    fn custom(&mut self, ui: &mut egui::Ui) {
+        for (name, settings) in &self.cfg.custom {
+            if ui
+                .selectable_label(self.cfg.profile == format!("personnel/{name}"), name)
+                .clicked()
+            {
+                self.cfg.profile = format!("personnel/{name}");
+                self.cfg.filters = settings.clone();
+                self.profile_name = name.clone();
+            }
+        }
+        ui.text_edit_singleline(&mut self.profile_name)
+            .on_hover_text("Nom du profil");
+        let name = self.profile_name.trim().to_owned();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!name.is_empty(), egui::Button::new("Enregistrer"))
+                .clicked()
+            {
+                self.cfg
+                    .custom
+                    .insert(name.clone(), self.cfg.filters.clone());
+                self.cfg.profile = format!("personnel/{name}");
+            }
+            if let Some(old) = self.cfg.profile.strip_prefix("personnel/") {
+                if ui
+                    .add_enabled(
+                        !name.is_empty() && old != name && !self.cfg.custom.contains_key(&name),
+                        egui::Button::new("Renommer"),
+                    )
+                    .clicked()
+                {
+                    if let Some(settings) = self.cfg.custom.remove(old) {
+                        self.cfg.custom.insert(name.clone(), settings);
+                        self.cfg.profile = format!("personnel/{name}");
+                    }
+                }
+            }
+            if ui.button("Exporter").clicked() {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("Profil JSON", &["json"])
+                    .set_file_name("profil-mandalens.json")
+                    .save_file()
+                {
+                    let exported = serde_json::to_vec_pretty(&self.cfg.filters)
+                        .map_err(|e| e.to_string())
+                        .and_then(|json| std::fs::write(file, json).map_err(|e| e.to_string()));
+                    if let Err(error) = exported {
+                        self.notice = error;
+                    }
+                }
+            }
+            if ui.button("Importer").clicked() {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("Profil JSON", &["json"])
+                    .pick_file()
+                {
+                    let imported =
+                        std::fs::read(&file)
+                            .map_err(|e| e.to_string())
+                            .and_then(|bytes| {
+                                serde_json::from_slice::<Settings>(&bytes)
+                                    .map_err(|e| e.to_string())
+                            });
+                    match imported {
+                        Ok(settings) => {
+                            let name = file
+                                .file_stem()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            self.cfg.custom.insert(name.clone(), settings.clone());
+                            self.cfg.profile = format!("personnel/{name}");
+                            let anti_flicker = self.cfg.filters.anti_flicker;
+                            self.cfg.filters = settings;
+                            self.cfg.filters.anti_flicker = anti_flicker;
+                            self.profile_name = name;
+                        }
+                        Err(error) => self.notice = error,
+                    }
+                }
+            }
+        });
+    }
+
+    fn settings(&mut self, ctx: &Context) {
+        let mut open = self.diagnostic;
+        egui::Window::new("Paramètres et diagnostic")
+            .open(&mut open)
+            .default_width(510.0)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                if ui.checkbox(&mut self.cfg.light, "Thème clair").changed() {
+                    theme(ctx, self.cfg.light);
+                }
+                ui.separator();
+                ui.heading("Traitement");
+                choices(
+                    ui,
+                    "moteur",
+                    &mut self.cfg.engine,
+                    [
+                        (Engine::Automatique, "Automatique"),
+                        (Engine::Gpu, "GPU"),
+                        (Engine::Cpu, "CPU"),
+                    ],
+                );
+                ui.label(&self.adapter);
+                if let Some(frame) = &self.output {
+                    ui.label(if frame.gpu {
+                        "Traitement mixte · tons GPU"
+                    } else {
+                        "Traitement CPU"
+                    });
+                }
+                ui.heading("Acquisition · Media Foundation");
+                ui.label(&self.status);
+                if let Some(camera) = self.cameras.get(self.camera) {
+                    ui.label(&camera.name);
+                }
+                ui.collapsing("Modes annoncés par le pilote", |ui| {
+                    for mode in &self.modes {
+                        ui.label(mode.label());
+                    }
+                });
+                ui.collapsing("Inventaire DirectShow",|ui| {
+                if ui.add_enabled(self.capture.is_none() && self.discovery.is_none(),egui::Button::new("Tester les filtres DirectShow"))
+                    .on_hover_text("Vérifie les noms, l’instanciation et la présence des interfaces matérielles. Arrêtez le flux avant le test.").clicked() {
+                    let (send,receive) = mpsc::channel();
+                    self.discovery = Some(receive);
+                    let ctx = ctx.clone();
+                    thread::spawn(move || {
+                        let _ = send.send(Discovery::DirectShow(capture::directshow::inspect(true)));
+                        ctx.request_repaint();
+                    });
+                }
+                match &self.directshow {
+                    Some(Ok(list)) if list.is_empty() => { ui.label("Aucun filtre de capture DirectShow"); }
+                    Some(Ok(list)) => { for item in list { ui.label(item); } }
+                    Some(Err(error)) => { ui.label(error); }
+                    None => {}
+                }
+            });
+            ui.label(format!(
+                    "Trames reçues {} · Remplacées avant traitement {}",
+                    self.captured, self.dropped
+                ));
+                if self.wanted {
+                    ui.label(format!("Acquisition {:.1} i/s · Résultats affichés {:.1} i/s",self.rates.0,self.rates.1));
+                }
+                if let Some(frame) = &self.output {
+                    ui.label(format!(
+                        "Acquisition {} × {} · Sortie {} × {}",
+                        frame.original.width(),
+                        frame.original.height(),
+                        frame.output.width(),
+                        frame.output.height()
+                    ));
+                    ui.label(format!(
+                        "Traitement {:.1} ms · Réception → résultat {:.1} ms",
+                        frame.time.as_secs_f64() * 1000.0,
+                        frame.latency.as_secs_f64() * 1000.0
+                    ));
+                    let hist = pipeline::histogram(&frame.original);
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(256.0, 52.0), egui::Sense::hover());
+                    let max = hist.iter().copied().max().unwrap_or(1).max(1) as f32;
+                    for (index, count) in hist.iter().enumerate() {
+                        let x = rect.left() + index as f32;
+                        let y = rect.bottom() - rect.height() * (*count as f32 / max).sqrt();
+                        ui.painter().line_segment(
+                            [Pos2::new(x, rect.bottom()), Pos2::new(x, y)],
+                            egui::Stroke::new(1.0_f32, Color32::from_rgb(85, 130, 249)),
+                        );
+                    }
+                }
+                if ui.button("Ouvrir une image de test").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+                        .pick_file()
+                    {
+                        self.open_test(path);
+                    }
+                }
+                if ui.button("Exporter le journal technique").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("mandalens-diagnostic.txt")
+                        .save_file()
+                    {
+                        let mut log = format!(
+                            "MandaLens {} · Media Foundation\n",
+                            env!("CARGO_PKG_VERSION")
+                        );
+                        for camera in &self.cameras {
+                            log.push_str(&format!("Périphérique · {}\n", camera.name));
+                        }
+                        for mode in &self.modes {
+                            log.push_str(&format!("Mode · {}\n", mode.label()));
+                        }
+                        if let Some(Ok(entries)) = &self.directshow {
+                        for entry in entries { log.push_str(&format!("DirectShow · {entry}\n")); }
+                    }
+                    log.push_str(&self.events.join("\n"));
+                        self.notice = std::fs::write(path, log)
+                            .map_or_else(|e| e.to_string(), |_| "Journal enregistré".into());
+                    }
+                }
+                ui.separator();
+                ui.heading("Projection");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Actualiser les écrans").clicked() {
+                        self.displays = projection::displays();
+                    }
+                    egui::ComboBox::from_id_salt("écrans")
+                        .selected_text(self.displays.get(self.cfg.projector).map_or_else(
+                            || "Écran indisponible".into(),
+                            |d| d.label(self.cfg.projector),
+                        ))
+                        .show_ui(ui, |ui| {
+                            for (i, display) in self.displays.iter().enumerate() {
+                                if ui
+                                    .selectable_value(&mut self.cfg.projector, i, display.label(i))
+                                    .changed()
+                                {
+                                    self.projection_started = false;
+                                }
+                            }
+                        });
+                });
+                choices(
+                    ui,
+                    "rideau",
+                    &mut self.curtain,
+                    [
+                        (Curtain::Image, "Image"),
+                        (Curtain::Noir, "Écran noir"),
+                        (Curtain::Blanc, "Écran blanc"),
+                    ],
+                );
+                slider(
+                    ui,
+                    &mut self.projection_zoom,
+                    1.0..=3.0,
+                    "Zoom de projection",
+                );
+                self.cfg.projection_zoom=Some(self.projection_zoom);
+                if ui
+                    .add_enabled(
+                        self.after.is_some() || self.projection_hold.is_some(),
+                        egui::Button::new(if self.projection_hold.is_some() {
+                            "Reprendre la projection"
+                        } else {
+                            "Geler la projection"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.projection_hold = if self.projection_hold.is_some() {
+                        None
+                    } else {
+                        self.output
+                            .as_ref()
+                            .map(|frame| texture(ctx, None, "projection figée", &frame.output))
+                    };
+                }
+                ui.separator();
+            });
+        self.diagnostic = open;
+    }
+
+    fn android_options(&mut self, ui: &mut egui::Ui) {
+        let active = self.wanted && self.using_phone;
+        control_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                control_label(ui, Icon::Phone, "Connexion USB");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let help = ui.add(
+                        egui::Button::new(egui::RichText::new("?").strong().color(icons::ACCENT))
+                            .selected(self.android_help)
+                            .min_size(egui::vec2(25.0, 25.0))
+                            .corner_radius(13),
+                    );
+                    help.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            "Aide au débogage USB",
+                        )
+                    });
+                    if help
+                        .on_hover_text("Comment activer le débogage USB")
+                        .clicked()
+                    {
+                        self.android_help = !self.android_help;
+                    }
+                });
+            });
+            if self.android_help {
+                ui.add_space(8.0);
+                usb_setup_guide(ui);
+                ui.add_space(7.0);
+            }
+            ui.add_space(5.0);
+            let (icon, action) = if active {
+                (Icon::Stop, "Arrêter le téléphone")
+            } else {
+                (Icon::Play, "Démarrer le téléphone")
+            };
+            let button = icons::named_button(ui, icon, action);
+            if ui.add(button).clicked() {
+                if active {
+                    self.stop();
+                } else {
+                    if let Some(capture) = &self.capture {
+                        capture.stop();
+                    }
+                    self.phone_status = Some("Connexion USB en cours…".into());
+                    self.begin_source(true);
+                    self.event("Connexion USB au téléphone…".into());
+                }
+            }
+            if let Some(status) = &self.phone_status {
+                ui.label(status);
+            }
+            if active && self.rates.0 > 0.0 {
+                if let Some(frame) = &self.output {
+                    ui.small(format!(
+                        "{} × {} · {:.1} i/s reçues",
+                        frame.original.width(),
+                        frame.original.height(),
+                        self.rates.0
+                    ));
+                }
+            }
+        });
+        let before = self.cfg.android_camera;
+        let focus = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.focus.clone());
+        let capability = focus
+            .as_ref()
+            .map_or(android::FocusAvailability::Waiting, |control| {
+                control.availability()
+            });
+        ui.add_space(8.0);
+        control_card(ui, |ui| {
+            control_label(ui, Icon::Resolution, "Mise au point");
+            match capability {
+                android::FocusAvailability::Available => {
+                    ui.checkbox(
+                        &mut self.cfg.android_camera.autofocus,
+                        "Mise au point automatique",
+                    );
+                    ui.add_enabled_ui(!self.cfg.android_camera.autofocus, |ui| {
+                        percent_slider(ui, &mut self.cfg.android_camera.focus, 0..=100, "Distance");
+                        ui.horizontal(|ui| {
+                            ui.small("Loin");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.small("Près");
+                                },
+                            );
+                        });
+                    });
+                }
+                android::FocusAvailability::Unsupported => {
+                    ui.small("Cet objectif ne propose pas de mise au point manuelle.");
+                }
+                android::FocusAvailability::Waiting => {
+                    ui.small("Démarrez le téléphone pour vérifier les réglages de l’objectif.");
+                }
+            }
+        });
+        if let Some(focus) = &focus {
+            focus.request(self.cfg.android_camera);
+        }
+
+        ui.add_space(8.0);
+        control_card(ui, |ui| {
+            control_label(ui, Icon::Rotate, "Rotation de l’image");
+            ui.add_enabled_ui(self.output.is_some(), |ui| {
+                let mut angle = self.cfg.filters.rotation_angle();
+                let previous = angle;
+                rotation_dial(ui, &mut angle);
+                if angle != previous {
+                    self.cfg.filters.set_rotation_angle(angle);
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        control_card(ui, |ui| {
+            control_label(ui, Icon::Camera, "Caméra du téléphone");
+            choices(
+                ui,
+                "objectif-android",
+                &mut self.cfg.android_camera.facing,
+                [
+                    (android::Facing::Back, "Arrière"),
+                    (android::Facing::Front, "Avant"),
+                ],
+            );
+            control_label(ui, Icon::Resolution, "Résolution maximale");
+            choices(
+                ui,
+                "taille-android",
+                &mut self.cfg.android_camera.max_size,
+                [(1280, "HD · 1 280 px"), (1920, "Full HD · 1 920 px")],
+            );
+            control_label(ui, Icon::Live, "Fréquence");
+            choices(
+                ui,
+                "frequence-android",
+                &mut self.cfg.android_camera.fps,
+                [(24, "24 i/s"), (30, "30 i/s"), (60, "60 i/s")],
+            );
+        });
+        let after = self.cfg.android_camera;
+        if active
+            && (before.facing != after.facing
+                || before.max_size != after.max_size
+                || before.fps != after.fps)
+        {
+            if let Some(capture) = &self.capture {
+                capture.stop();
+            }
+            self.held = None;
+            self.burst = None;
+            self.samples.clear();
+            self.frozen = false;
+            self.frozen_enhancement = false;
+            self.generation = self.generation.wrapping_add(1);
+            self.pending = false;
+            self.rate_sample = (Instant::now(), 0, self.presented);
+            self.rates = (0.0, 0.0);
+            self.phone_status = Some("Application des réglages caméra…".into());
+        }
+        ui.add_space(7.0);
+        let enhance = icons::named_button(ui, Icon::Ai, "Améliorer l’image");
+        if ui.add_enabled(self.output.is_some(), enhance).clicked() {
+            self.toggle_pane(Pane::Advanced);
+        }
+    }
+
+    fn source_options(&mut self, ctx: &Context, ui: &mut egui::Ui) {
+        ui.add_space(5.0);
+        control_card(ui, |ui| {
+            let idle = self.capture.is_none() && !self.wanted && self.discovery.is_none();
+            control_label(ui, Icon::Live, "Caméra");
+            ui.add_enabled_ui(idle, |ui| {
+                let previous = self.camera;
+                egui::ComboBox::from_id_salt("camera")
+                    .width(ui.available_width())
+                    .selected_text(
+                        self.cameras
+                            .get(self.camera)
+                            .map_or("Aucune caméra", |c| &c.name),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (i, camera) in self.cameras.iter().enumerate() {
+                            ui.selectable_value(&mut self.camera, i, &camera.name);
+                        }
+                    });
+                if previous != self.camera {
+                    self.modes.clear();
+                    self.mode = 0;
+                    self.cfg.mode.clear();
+                    if let Some(camera) = self.cameras.get(self.camera) {
+                        self.cfg.camera = camera.id.clone();
+                        self.discover(ctx, Some(camera.id.clone()));
+                    }
+                } else if tool_row(ui, Icon::Rotate, "Actualiser les caméras", true, false)
+                    .clicked()
+                {
+                    self.discover(ctx, None);
+                }
+            });
+            if self.wanted {
+                ui.label(
+                    egui::RichText::new("Arrêtez la caméra pour changer de périphérique.").small(),
+                );
+            }
+        });
+        ui.add_space(7.0);
+        control_card(ui, |ui| {
+            self.video_mode_controls(ui);
+            if self.modes.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "Les réglages vidéo apparaissent lorsque la caméra est détectée.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            } else if self.wanted {
+                ui.label(
+                    egui::RichText::new(format!("{:.1} i/s reçues", self.rates.0))
+                        .small()
+                        .weak(),
+                );
+            }
+        });
+        ui.add_space(7.0);
+        control_card(ui, |ui| {
+            control_label(ui, Icon::Sliders, "Réglages caméra");
+            let mut controls = self.cfg.auto_controls.unwrap_or(true);
+            if ui.checkbox(&mut controls,"Réglages automatiques de la caméra").on_hover_text("À l’ouverture, autoriser le pilote à régler la mise au point, la lumière et les couleurs.").changed(){
+            self.cfg.auto_controls=Some(controls);
+            if !self.using_phone {
+                if let Some(capture)=&self.capture {capture.stop();}
+            }
+        }
+            ui.checkbox(&mut self.cfg.filters.anti_flicker, "Stabiliser la luminosité en direct")
+            .on_hover_text("Atténue les variations globales dans la vue améliorée. La vue originale affiche le signal brut.");
+        });
+        ui.add_space(6.0);
+        if tool_row(
+            ui,
+            Icon::ImageSettings,
+            "Paramètres et diagnostics",
+            true,
+            false,
+        )
+        .clicked()
+        {
+            self.pane = None;
+            self.diagnostic = true;
+        }
+    }
+
+    fn video_mode_controls(&mut self, ui: &mut egui::Ui) {
+        let current = self.mode.checked_sub(1).and_then(|i| self.modes.get(i));
+        let previous_res = current.map(Mode::dimensions);
+        let mut resolution = previous_res;
+        let mut resolutions = Vec::new();
+        for mode in &self.modes {
+            if !resolutions.contains(&mode.dimensions()) {
+                resolutions.push(mode.dimensions());
+            }
+        }
+        control_label(ui, Icon::Resolution, "Résolution");
+        ui.add_enabled_ui(!resolutions.is_empty() && self.discovery.is_none(), |ui| {
+            egui::ComboBox::from_id_salt("resolution")
+                .width(ui.available_width())
+                .selected_text(
+                    resolution.map_or_else(|| "Automatique".into(), |(w, h)| format!("{w} × {h}")),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut resolution, None, "Automatique");
+                    for (w, h) in resolutions {
+                        ui.selectable_value(&mut resolution, Some((w, h)), format!("{w} × {h}"));
+                    }
+                });
+        });
+
+        // The native mode list is sorted by size and frequency. Changing size picks the
+        // fastest advertised mode at that size; explicit rate and format refine the choice.
+        let mut next = if resolution == previous_res {
+            self.mode
+        } else {
+            resolution
+                .and_then(|size| self.modes.iter().position(|mode| mode.dimensions() == size))
+                .map_or(0, |i| i + 1)
+        };
+        let effective_resolution = resolution.or_else(|| self.modes.first().map(Mode::dimensions));
+        let active = next.checked_sub(1).and_then(|i| self.modes.get(i));
+        let old_rate = active.and_then(Mode::rate);
+        let mut rate = old_rate;
+        ui.add_space(5.0);
+        control_label(ui, Icon::Live, "Fréquence");
+        let mut rates = Vec::new();
+        for mode in self
+            .modes
+            .iter()
+            .filter(|m| Some(m.dimensions()) == effective_resolution)
+        {
+            if let Some(rate) = mode.rate() {
+                if !rates.contains(&rate) {
+                    rates.push(rate);
+                }
+            }
+        }
+        ui.add_enabled_ui(!rates.is_empty() && self.discovery.is_none(), |ui| {
+            egui::ComboBox::from_id_salt("frequency")
+                .width(ui.available_width())
+                .selected_text(rate.map_or_else(|| "Automatique".into(), frequency_label))
+                .show_ui(ui, |ui| {
+                    for item in rates {
+                        ui.selectable_value(&mut rate, Some(item), frequency_label(item));
+                    }
+                });
+        });
+        if rate != old_rate {
+            if let Some(i) = self
+                .modes
+                .iter()
+                .position(|m| Some(m.dimensions()) == effective_resolution && m.rate() == rate)
+            {
+                next = i + 1;
+            }
+        }
+        ui.add_space(5.0);
+        control_label(ui, Icon::Screen, "Format vidéo");
+        let mut format = next;
+        let fixed = next.checked_sub(1).and_then(|i| self.modes.get(i));
+        ui.add_enabled_ui(fixed.is_some(), |ui| {
+            egui::ComboBox::from_id_salt("video-format")
+                .width(ui.available_width())
+                .selected_text(fixed.map_or("Automatique", Mode::format))
+                .show_ui(ui, |ui| {
+                    if let Some(fixed) = fixed {
+                        for (i, mode) in self.modes.iter().enumerate() {
+                            if mode.dimensions() == fixed.dimensions()
+                                && mode.rate() == fixed.rate()
+                            {
+                                ui.selectable_value(&mut format, i + 1, mode.format());
+                            }
+                        }
+                    }
+                });
+        });
+        if format != self.mode {
+            self.mode = format;
+            self.cfg.mode = self
+                .mode
+                .checked_sub(1)
+                .and_then(|i| self.modes.get(i))
+                .map_or_else(String::new, Mode::label);
+            if self.wanted && !self.using_phone {
+                self.frozen = false;
+                self.frozen_enhancement = false;
+                self.clear_selection();
+                if let Some(worker) = &self.capture {
+                    worker.stop();
+                }
+            }
+        }
+    }
+
+    fn start_selection(&mut self) {
+        self.selecting_text = false;
+        self.selecting = !self.selecting;
+        self.selection_start = None;
+        if self.selecting {
+            self.pane = None;
+            self.cfg.comparison = Comparison::Amelioree;
+            self.annotations.enabled = false;
+            self.notice = "Tracez la zone à photographier".into();
+        }
+    }
+
+    fn clear_selection(&mut self) {
+        self.selecting_text = false;
+        self.selection = None;
+        self.selection_start = None;
+        self.selecting = false;
+        if self.cfg.export == Export::Selection {
+            self.cfg.export = Export::Amelioree;
+        }
+    }
+
+    fn selection_overlay(&mut self, ui: &egui::Ui, image: Rect) {
+        let normalize = |pos: Pos2| {
+            Pos2::new(
+                ((pos.x - image.left()) / image.width()).clamp(0., 1.),
+                ((pos.y - image.top()) / image.height()).clamp(0., 1.),
+            )
+        };
+        if self.selecting {
+            let drag = ui
+                .interact(image, ui.id().with("zone-photo"), egui::Sense::drag())
+                .on_hover_and_drag_cursor(egui::CursorIcon::Crosshair);
+            if drag.drag_started() {
+                self.selection = None;
+                self.selection_start = ui.input(|i| i.pointer.press_origin()).map(normalize);
+            }
+            if let (Some(start), Some(pos)) = (self.selection_start, drag.interact_pointer_pos()) {
+                let area = Rect::from_two_pos(start, normalize(pos));
+                if area.width() > 0.005 && area.height() > 0.005 {
+                    self.selection = Some(area);
+                } else if drag.drag_stopped() {
+                    self.selection = None;
+                }
+            }
+            if drag.drag_stopped() {
+                self.selection_start = None;
+                if self.selection.is_some() {
+                    self.selecting = false;
+                    if self.selecting_text {
+                        self.restore_text_region();
+                    } else {
+                        self.save_capture_as(true, Export::Selection);
+                    }
+                    self.clear_selection();
+                }
+            }
+        }
+        if let Some(rect) = self.selection {
+            let project =
+                |p: Pos2| image.min + egui::vec2(p.x * image.width(), p.y * image.height());
+            let area = Rect::from_min_max(project(rect.min), project(rect.max));
+            ui.painter().rect_stroke(
+                area,
+                2,
+                egui::Stroke::new(2.0_f32, crate::icons::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    fn photo_options(&mut self, ui: &mut egui::Ui) {
+        let ready = self.output.is_some();
+        ui.add_space(5.0);
+        control_card(ui, |ui| {
+            let visuals = ui.visuals().selection;
+            let photo = icons::named_button(ui, Icon::Camera, "Prendre la photo")
+                .min_size(egui::vec2(ui.available_width(), 42.0))
+                .fill(visuals.bg_fill)
+                .stroke(visuals.stroke)
+                .corner_radius(12);
+            if ui
+                .add_enabled(ready, photo)
+                .on_hover_text("Prendre la photo · F8")
+                .clicked()
+            {
+                self.save_capture(false);
+            }
+            if tool_row(ui, Icon::Crop, "Capturer une zone", ready, self.selecting)
+                .on_hover_text("Sélectionner une zone · F4")
+                .clicked()
+            {
+                if !self.selecting {
+                    self.start_selection();
+                }
+                self.pane = None;
+            }
+            if tool_row(ui, Icon::Document, "Copier l’image", ready, false).clicked() {
+                self.save_capture(true);
+            }
+            if self.selection.is_some()
+                && tool_row(ui, Icon::Rotate, "Effacer la sélection", true, false).clicked()
+            {
+                self.clear_selection();
+            }
+        });
+        ui.add_space(7.0);
+        control_card(ui, |ui| {
+            ui.columns(2, |columns| {
+                let [image, format] = columns else {
+                    unreachable!()
+                };
+                control_label(image, Icon::Compare, "Image");
+                image.spacing_mut().combo_width = image.available_width();
+                choices(
+                    image,
+                    "type sortie",
+                    &mut self.cfg.export,
+                    [
+                        (Export::Originale, "Originale"),
+                        (Export::Amelioree, "Améliorée"),
+                        (Export::Annotee, "Annotée"),
+                        (Export::Comparaison, "Comparaison"),
+                    ],
+                );
+                control_label(format, Icon::PhotoOptions, "Format");
+                format.spacing_mut().combo_width = format.available_width();
+                choices(
+                    format,
+                    "format",
+                    &mut self.cfg.format,
+                    [
+                        (config::PhotoFormat::Png, "PNG"),
+                        (config::PhotoFormat::Jpeg, "JPEG"),
+                        (config::PhotoFormat::Bmp, "BMP"),
+                        (config::PhotoFormat::Webp, "WebP"),
+                    ],
+                );
+            });
+        });
+        ui.add_space(7.0);
+        control_card(ui, |ui| {
+            if tool_row(ui, Icon::Folder, "Choisir le dossier", true, false).clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.cfg.destination = Some(dir);
+                }
+            }
+            if let Some(dir) = &self.cfg.destination {
+                let path = dir.display().to_string();
+                ui.add(egui::Label::new(egui::RichText::new(&path).small().weak()).truncate())
+                    .on_hover_text(path);
+            }
+        });
+    }
+
+    fn save_capture(&mut self, clipboard: bool) {
+        self.save_capture_as(clipboard, self.cfg.export);
+    }
+
+    fn save_capture_as(&mut self, clipboard: bool, export: Export) {
+        if self.selecting {
+            self.notice = "Terminez la sélection avant de prendre la photo".into();
+            return;
+        }
+        let Some(frame) = &self.output else {
+            return;
+        };
+        let combined;
+        let image = match export {
+            Export::Originale => &*frame.original,
+            Export::Selection => {
+                let Some(rect) = self.selection else {
+                    self.notice = "Sélectionnez une zone avant de prendre la photo".into();
+                    return;
+                };
+                let (w, h) = frame.output.dimensions();
+                let x = (rect.min.x * w as f32).floor() as u32;
+                let y = (rect.min.y * h as f32).floor() as u32;
+                let right = ((rect.max.x * w as f32).ceil() as u32).min(w);
+                let bottom = ((rect.max.y * h as f32).ceil() as u32).min(h);
+                combined = image::imageops::crop_imm(&frame.output, x, y, right - x, bottom - y)
+                    .to_image();
+                &combined
+            }
+            Export::Amelioree => &frame.output,
+            Export::Annotee => {
+                combined = self.annotations.composite(&frame.output);
+                &combined
+            }
+            Export::Comparaison => {
+                let a = &frame.original;
+                let b = &frame.output;
+                let mut pair = RgbaImage::from_pixel(
+                    a.width() + b.width(),
+                    a.height().max(b.height()),
+                    image::Rgba([0, 0, 0, 255]),
+                );
+                image::imageops::replace(&mut pair, a.as_ref(), 0, 0);
+                image::imageops::replace(&mut pair, b, i64::from(a.width()), 0);
+                combined = pair;
+                &combined
+            }
+        };
+        let result = if clipboard {
+            let result = (|| {
+                if self.clipboard.is_none() {
+                    self.clipboard = Some(arboard::Clipboard::new()?);
+                }
+                if let Some(clipboard) = &mut self.clipboard {
+                    clipboard.set_image(arboard::ImageData {
+                        width: image.width() as usize,
+                        height: image.height() as usize,
+                        bytes: std::borrow::Cow::Borrowed(image.as_raw()),
+                    })?;
+                }
+                Ok::<_, arboard::Error>(())
+            })();
+            result
+                .map(|()| "Image copiée".into())
+                .map_err(|e| e.to_string())
+        } else {
+            let dir = self
+                .cfg
+                .destination
+                .clone()
+                .or_else(|| self.dir.as_ref().map(|dir| dir.join("captures")));
+            if let Some(dir) = dir {
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let file = dir.join(format!("MandaLens-{stamp}.{}", self.cfg.format.extension()));
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| {
+                        let result = if self.cfg.format.extension() == "jpg" {
+                            image::DynamicImage::ImageRgba8(image.clone())
+                                .into_rgb8()
+                                .save(&file)
+                        } else {
+                            image.save(&file)
+                        };
+                        result.map_err(|e| e.to_string())
+                    })
+                    .map(|()| format!("Capture enregistrée · {}", file.display()))
+            } else {
+                Err("Choisissez un dossier de captures".into())
+            }
+        };
+        self.notice = result.unwrap_or_else(|error| error);
+    }
+
+    fn canvas(&mut self, ctx: &Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new())
+            .show(ctx, |ui| {
+                let area = ui.available_rect_before_wrap();
+                let (Some(before), Some(after)) = (&self.before, &self.after) else {
+                    let window = ctx.screen_rect();
+                    let symmetric_edge = window.right() - (area.left() - window.left());
+                    let guides =
+                        Rect::from_min_max(area.min, Pos2::new(symmetric_edge, area.bottom()));
+                    focus_frame(ui.painter(), guides.shrink(21.0));
+                    let width = area.width().min(area.height() * 0.88).clamp(1.0, 290.0);
+                    centered_welcome(ctx, width, |ui| {
+                        icons::wordmark(ui, width);
+                        ui.add_space(15.0);
+                        if self.wanted {
+                            ui.label("En attente de la première trame");
+                        } else {
+                            let blocker = self.capture_start_blocker();
+                            if welcome_camera_button(ui, blocker.is_none()).clicked() {
+                                self.toggle_capture();
+                            }
+                            if let Some(status) = blocker {
+                                ui.label(egui::RichText::new(status).small().weak());
+                            }
+                        }
+                    });
+                    return;
+                };
+                let comparison = self.cfg.comparison;
+                let copy_full = !self.selecting
+                    && ui.rect_contains_pointer(area)
+                    && ui.input(|input| {
+                        input
+                            .pointer
+                            .button_double_clicked(egui::PointerButton::Primary)
+                    });
+                let paint = |ui: &egui::Ui, tex: &TextureHandle, rect: Rect| {
+                    ui.painter().add(
+                        egui::epaint::RectShape::filled(rect, 12, Color32::WHITE)
+                            .with_texture(tex.id(), UV),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        12,
+                        egui::Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(74, 172, 224, 100),
+                        ),
+                        egui::StrokeKind::Outside,
+                    );
+                };
+                let area = area.shrink(if self.cfg.toolbar_collapsed { 0.0 } else { 7.0 });
+                let target = if comparison == Comparison::Juxtaposee {
+                    let left = Rect::from_min_max(
+                        area.min,
+                        Pos2::new(area.center().x - 4.0, area.bottom()),
+                    );
+                    let right =
+                        Rect::from_min_max(Pos2::new(area.center().x + 4.0, area.top()), area.max);
+                    paint(ui, before, projection::fit(left, before.size_vec2()));
+                    let rect = projection::fit(right, after.size_vec2());
+                    paint(ui, after, rect);
+                    rect
+                } else {
+                    let tex = if comparison == Comparison::Originale {
+                        before
+                    } else {
+                        after
+                    };
+                    let rect = projection::fit(area, tex.size_vec2());
+                    paint(ui, tex, rect);
+                    if comparison == Comparison::Separateur {
+                        let x = rect.left() + rect.width() * self.split;
+                        let handle = if self.annotations.enabled {
+                            Rect::from_min_max(
+                                Pos2::new(x - 8.0, rect.top()),
+                                Pos2::new(x + 8.0, rect.bottom()),
+                            )
+                        } else {
+                            rect
+                        };
+                        let response = ui.interact(
+                            handle,
+                            ui.id().with("séparateur"),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if let Some(p) = response.interact_pointer_pos() {
+                            self.split = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                        }
+                        let x = rect.left() + rect.width() * self.split;
+                        let clip = Rect::from_min_max(rect.min, Pos2::new(x, rect.bottom()));
+                        ui.painter().with_clip_rect(clip).image(
+                            before.id(),
+                            projection::fit(rect, before.size_vec2()),
+                            UV,
+                            Color32::WHITE,
+                        );
+                        ui.painter().line_segment(
+                            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                            egui::Stroke::new(2.0_f32, Color32::WHITE),
+                        );
+                    }
+                    rect
+                };
+                if comparison != Comparison::Juxtaposee {
+                    let frame = target.expand(4.0).intersect(ui.max_rect());
+                    focus_frame(ui.painter(), frame);
+                }
+                if copy_full {
+                    let export = match comparison {
+                        Comparison::Originale => Export::Originale,
+                        Comparison::Juxtaposee => Export::Comparaison,
+                        _ => Export::Annotee,
+                    };
+                    self.save_capture_as(true, export);
+                }
+                if comparison == Comparison::Amelioree || self.selecting_text {
+                    self.selection_overlay(ui, target);
+                }
+                if self.annotations.enabled && comparison != Comparison::Originale {
+                    let response = ui.interact(
+                        target,
+                        ui.id().with("annotations"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    self.annotations.interact(&response, target);
+                }
+                if comparison != Comparison::Originale {
+                    self.annotations.paint(ui.painter(), target);
+                }
+            });
+    }
+
+    fn projector(&mut self, ctx: &Context) {
+        let id = egui::ViewportId::from_hash_of(("projection", self.cfg.projector));
+        if !self.projection {
+            self.projection_started = false;
+            return;
+        }
+        let Some(display) = self.displays.get(self.cfg.projector) else {
+            self.notice = "Écran de projection indisponible".into();
+            self.projection = false;
+            return;
+        };
+        let mut closed = false;
+        let mut embedded = false;
+        let start = self.projection_started;
+        ctx.show_viewport_immediate(
+            id,
+            display.viewport(ctx.pixels_per_point()),
+            |view, class| {
+                if class == egui::ViewportClass::Embedded {
+                    embedded = true;
+                    return;
+                }
+                closed =
+                    view.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape));
+                if start {
+                    view.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                }
+                projection::draw(
+                    view,
+                    self.projection_hold.as_ref().or(self.after.as_ref()),
+                    &self.annotations,
+                    self.curtain,
+                    self.projection_zoom,
+                );
+            },
+        );
+        if embedded {
+            self.projection = false;
+            self.notice = "Le moteur d’affichage ne peut pas ouvrir la projection".into();
+        } else if closed {
+            self.projection = false;
+        }
+        if !start {
+            ctx.request_repaint();
+        }
+        self.projection_started = true;
+    }
+
+    fn persist(&mut self, ctx: &Context, changed: bool) {
+        if changed {
+            self.changed = Instant::now();
+        }
+        let Ok(current) = serde_json::to_vec(&self.cfg) else {
+            return;
+        };
+        if current == self.saved {
+            return;
+        }
+        if self.changed.elapsed() < Duration::from_millis(400) {
+            ctx.request_repaint_after(Duration::from_millis(400));
+            return;
+        }
+        if let Some(dir) = &self.dir {
+            match config::save(dir, &self.cfg) {
+                Ok(()) => self.saved = current,
+                Err(error) => {
+                    self.notice = format!("Configuration · {error}");
+                    ctx.request_repaint_after(Duration::from_secs(2));
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.fullscreen {
+            [0.0, 0.0, 0.0, 1.0]
+        } else if visuals.dark_mode {
+            [0.004, 0.009, 0.019, 1.0]
+        } else {
+            [0.68, 0.79, 0.87, 1.0]
+        }
+    }
+
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        let old = self.cfg.filters.clone();
+        let old_engine = self.cfg.engine;
+        if !self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.pane = None;
+            self.selecting = false;
+            self.selecting_text = false;
+            self.selection_start = None;
+        }
+        self.shortcuts(ctx);
+        // The viewport command sent by a toolbar click takes effect after this frame.
+        let fullscreen = self.fullscreen;
+        crate::window::round_corners(ctx, frame, fullscreen);
+        let had_image = self.after.is_some();
+        if !fullscreen {
+            backdrop(ctx, had_image);
+            self.header(ctx);
+            self.annotation_controls(ctx);
+            self.tools_sidebar(ctx);
+            self.sidebar(ctx);
+            if self.diagnostic {
+                self.settings(ctx);
+            }
+        }
+        let settings = &self.cfg.filters;
+        if old.zoom != settings.zoom
+            || old.rotation_angle() != settings.rotation_angle()
+            || old.perspective != settings.perspective
+            || old.corners != settings.corners
+        {
+            self.clear_selection();
+        }
+        let changed = old != self.cfg.filters || old_engine != self.cfg.engine;
+        if changed && self.last.is_some() {
+            self.pending = true;
+        }
+        self.poll(ctx);
+        if had_image != self.after.is_some() {
+            ctx.request_repaint();
+        }
+        if fullscreen {
+            projection::draw(
+                ctx,
+                self.after.as_ref(),
+                &self.annotations,
+                Curtain::Image,
+                1.0,
+            );
+            if !self.selecting
+                && ctx.input(|i| {
+                    i.pointer
+                        .button_double_clicked(egui::PointerButton::Primary)
+                })
+            {
+                self.save_capture_as(true, Export::Annotee);
+            }
+        } else {
+            self.canvas(ctx);
+            self.toast(ctx);
+        }
+        self.projector(ctx);
+        self.persist(ctx, changed);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if let Some(dir) = &self.dir {
+                if let Err(error) = config::save(dir, &self.cfg) {
+                    self.notice = error.to_string();
+                }
+            }
+        }
+    }
+}
+
+fn enhance_ultra_output(
+    raw: &RgbaImage,
+    output: RgbaImage,
+    samples: &[Arc<RgbaImage>],
+    settings: &Settings,
+    gpu: Option<&mut Gpu>,
+) -> (RgbaImage, &'static str, bool) {
+    use crate::sr::Model::Fsrcnn;
+    if !crate::ultra::supports_double_size(&output) {
+        return (output, "Image traitée · définition native", false);
+    }
+    if !settings.perspective && settings.rotation_angle() == 0 && settings.zoom <= 1.0 {
+        if let Some(image) =
+            crate::fusion_hd::reconstruct(raw, &output, samples, settings.intensity)
+        {
+            return (image, "Reconstruction ×2 à partir de plusieurs vues", true);
+        }
+    }
+    let (width, height) = output.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    if let Some(gpu) = gpu {
+        let result = crate::tiles::process(&output, 2, 192, 16, |tile| gpu.neural(tile, Fsrcnn));
+        if let Ok(image) = result {
+            return (image, "Agrandissement neuronal ×2 · GPU", true);
+        }
+    }
+    if pixels <= 65_536 {
+        if let Ok(image) = crate::sr::enhance(&output, Fsrcnn) {
+            return (image, "Agrandissement neuronal ×2 · CPU", true);
+        }
+    }
+    (
+        crate::ultra::enlarge_detail(&output),
+        "Agrandissement ×2 avec renforcement des contours",
+        true,
+    )
+}
+
+fn upscale(
+    source: &RgbaImage,
+    model: crate::sr::Model,
+    mut gpu: Option<&mut Gpu>,
+) -> Result<(RgbaImage, &'static str), String> {
+    use crate::sr::{self, Model};
+    if model == Model::RealEsrgan {
+        return crate::realesrgan::enhance(source).map(|output| (output, "Vulkan"));
+    }
+    let scale = model.scale();
+    let pixels = u64::from(source.width()) * u64::from(source.height());
+    if pixels * u64::from(scale.pow(2)) > crate::ultra::MAX_OUTPUT_PIXELS {
+        return Err(
+            "Image trop grande pour cet agrandissement. Essaie ×2 ou une zone plus petite.".into(),
+        );
+    }
+    let mut backend = if gpu.is_some() { "GPU" } else { "CPU" };
+    let mut infer = |tile: &RgbaImage| {
+        if let Some(device) = gpu.as_deref_mut() {
+            match device.neural(tile, model) {
+                Ok(image) => return Ok(image),
+                Err(_) => {
+                    gpu = None;
+                    backend = "CPU";
+                }
+            }
+        }
+        sr::enhance(tile, model).map_err(str::to_owned)
+    };
+    let output = if pixels <= model.pixel_limit(true) {
+        infer(source)
+    } else {
+        crate::tiles::process(source, scale, 192, 16, infer)
+    }?;
+    Ok((output, backend))
+}
+
+fn restoration_model(settings: &Settings) -> crate::restoration::Model {
+    if settings.engine_mode == crate::engine::Mode::Fidelite {
+        crate::restoration::Model::Aucun
+    } else {
+        settings.restoration
+    }
+}
+fn neural_model(settings: &Settings) -> crate::sr::Model {
+    use crate::{engine::Mode, sr::Model};
+    if settings.engine_mode == Mode::Fidelite {
+        Model::Aucun
+    } else if settings.neural && settings.neural_model == Model::Aucun {
+        Model::Fsrcnn
+    } else {
+        settings.neural_model
+    }
+}
+fn frequency_label((numerator, denominator): (u32, u32)) -> String {
+    let rate = f64::from(numerator) / f64::from(denominator);
+    if numerator % denominator == 0 {
+        format!("{rate:.0} i/s")
+    } else {
+        format!("{rate:.2} i/s").replace(".", ",")
+    }
+}
+
+fn header_bar(
+    ctx: &Context,
+    collapsed: bool,
+    open: f32,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    if collapsed {
+        return egui::Area::new(egui::Id::new("commandes-compactes"))
+            .anchor(egui::Align2::RIGHT_TOP, [-9.0, 5.0])
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .show(ctx, |ui| {
+                let width = 3.0 * 30.0 + 29.0 + 3.0 * ui.spacing().item_spacing.x;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 32.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| header_window_controls(ctx, ui, true),
+                )
+                .inner
+            })
+            .inner;
+    }
+    let height = COMPACT_COMMAND_HEIGHT + 18.0 * open;
+    egui::TopBottomPanel::top("commandes")
+        .show_separator_line(false)
+        .exact_height(height)
+        .frame(egui::Frame::new().inner_margin(egui::Margin {
+            left: 9,
+            right: 9,
+            top: 5,
+            bottom: 3,
+        }))
+        .show(ctx, |ui| {
+            ui.add_space(1.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let toggle = header_window_controls(ctx, ui, false);
+                ui.allocate_ui_with_layout(
+                    ui.available_size(),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if open >= 0.95 {
+                            contents(ui);
+                        } else {
+                            let drag = ui.interact(
+                                ui.available_rect_before_wrap(),
+                                ui.id().with("déplacer-barre-compacte"),
+                                egui::Sense::click_and_drag(),
+                            );
+                            title_drag(ctx, drag);
+                        }
+                    },
+                );
+                toggle
+            })
+            .inner
+        })
+        .inner
+}
+
+fn header_window_controls(ctx: &Context, ui: &mut egui::Ui, collapsed: bool) -> egui::Response {
+    App::window_controls(ctx, ui);
+    let (angle, label) = if collapsed {
+        (std::f32::consts::PI, "Déployer la barre")
+    } else {
+        (0.0, "Replier la barre vers le haut")
+    };
+    icons::chevron(ui, angle, label)
+}
+
+fn welcome_camera_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    let visuals = ui.visuals().selection;
+    let button = icons::named_button(ui, Icon::Play, "Démarrer la caméra")
+        .min_size(egui::vec2(166.0, 42.0))
+        .fill(visuals.bg_fill)
+        .stroke(visuals.stroke)
+        .corner_radius(12);
+    ui.add_enabled(enabled, button)
+}
+
+fn centered_welcome(
+    ctx: &Context,
+    width: f32,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    egui::Area::new(egui::Id::new("accueil-mandalens-centre"))
+        .fixed_pos(ctx.screen_rect().center())
+        .pivot(egui::Align2::CENTER_CENTER)
+        .constrain(false)
+        .default_width(width)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.vertical_centered(contents);
+        })
+        .response
+}
+
+fn annotation_column(ctx: &Context, compact_header: bool, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::SidePanel::right("annotation-outils")
+        .resizable(false)
+        .show_separator_line(false)
+        .exact_width(80.0)
+        .frame(egui::Frame::new())
+        .show(ctx, |ui| {
+            ui.add_space(if compact_header {
+                COMPACT_COMMAND_HEIGHT + 5.0
+            } else {
+                5.0
+            });
+            egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.vertical_centered(contents);
+                });
+        });
+}
+
+fn tools_column(ctx: &Context, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::SidePanel::left("colonne-outils")
+        .resizable(false)
+        .show_separator_line(false)
+        .exact_width(60.0)
+        .frame(egui::Frame::new())
+        .show(ctx, |ui| {
+            ui.add_space(5.0);
+            ui.vertical_centered(contents);
+        });
+}
+
+fn usb_setup_guide(ui: &mut egui::Ui) {
+    ui.label(egui::RichText::new("Débogage USB").size(16.0).strong());
+    ui.add_space(4.0);
+    for (icon, title, description) in [
+        (
+            Icon::UsbDeveloper,
+            "Activer le mode développeur",
+            "Dans Paramètres, ouvre À propos du téléphone. Touche 7 fois Numéro de version.",
+        ),
+        (
+            Icon::UsbCable,
+            "Activer le débogage USB",
+            "Ouvre Options pour les développeurs et active Débogage USB.",
+        ),
+        (
+            Icon::UsbAuthorize,
+            "Autoriser ce PC",
+            "Branche le câble USB, déverrouille le téléphone et touche Autoriser.",
+        ),
+    ] {
+        egui::Frame::new()
+            .fill(ui.visuals().widgets.inactive.weak_bg_fill)
+            .corner_radius(10)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    icons::emblem_sized(ui, icon, 27.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(title).size(13.5).strong());
+                        ui.label(egui::RichText::new(description).size(12.0));
+                    });
+                });
+            });
+        ui.add_space(4.0);
+    }
+    ui.hyperlink_to(
+        "Où trouver le numéro de version selon la marque ?",
+        "https://developer.android.com/studio/debug/dev-options?hl=fr",
+    );
+}
+
+fn angle_at(point: egui::Vec2) -> u16 {
+    let degrees = point.x.atan2(-point.y).to_degrees();
+    (degrees.round() as i32).rem_euclid(360) as u16
+}
+
+fn rotation_dial(ui: &mut egui::Ui, angle: &mut u16) {
+    ui.vertical_centered(|ui| {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(118.0, 118.0), egui::Sense::click_and_drag());
+        let center = rect.center();
+        let radius = 43.0;
+        if let Some(pos) = response.interact_pointer_pos() {
+            let point = pos - center;
+            if point.length() > radius * 0.5 {
+                *angle = angle_at(point);
+            }
+        }
+        let painter = ui.painter_at(rect);
+        let ring = ui.visuals().widgets.inactive.bg_stroke.color;
+        painter.circle_filled(center, radius, ui.visuals().extreme_bg_color);
+        painter.circle_stroke(center, radius, egui::Stroke::new(1.5_f32, ring));
+        for index in 0..24 {
+            let (sin, cos) = (index as f32 * std::f32::consts::TAU / 24.0).sin_cos();
+            let direction = egui::vec2(sin, -cos);
+            let tick = if index % 6 == 0 { 7.0 } else { 4.0 };
+            painter.line_segment(
+                [
+                    center + direction * (radius + 3.0),
+                    center + direction * (radius + 3.0 + tick),
+                ],
+                egui::Stroke::new(1.0_f32, ui.visuals().weak_text_color()),
+            );
+        }
+        let (sin, cos) = f32::from(*angle).to_radians().sin_cos();
+        let thumb = center + radius * egui::vec2(sin, -cos);
+        painter.circle_filled(thumb, 5.5, icons::ACCENT);
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            format!("{angle}°"),
+            egui::FontId::proportional(25.0),
+            ui.visuals().strong_text_color(),
+        );
+        response
+            .on_hover_text("Glissez autour du cercle · 1° par pas")
+            .on_hover_cursor(egui::CursorIcon::Grab);
+
+        let button_size = (egui::Vec2::splat(32.0) + 2.0 * ui.spacing().button_padding)
+            .max(egui::vec2(39.0, 38.0));
+        let width = 3.0 * button_size.x + 2.0 * ui.spacing().item_spacing.x;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, button_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let enabled = ui.is_enabled();
+                if icons::button(
+                    ui,
+                    Icon::AngleMinus,
+                    "Tourner de 1° à gauche",
+                    enabled,
+                    false,
+                )
+                .clicked()
+                {
+                    *angle = (*angle + 359) % 360;
+                }
+                if icons::button(
+                    ui,
+                    Icon::AnglePlus,
+                    "Tourner de 1° à droite",
+                    enabled,
+                    false,
+                )
+                .clicked()
+                {
+                    *angle = (*angle + 1) % 360;
+                }
+                if icons::button(ui, Icon::AngleReset, "Réinitialiser à 0°", enabled, false)
+                    .clicked()
+                {
+                    *angle = 0;
+                }
+            },
+        );
+    });
+}
+
+fn zoom_control(ui: &mut egui::Ui, zoom: &mut f32, enabled: bool) -> egui::Response {
+    ui.vertical_centered(|ui| {
+        let value = format!("{zoom:.1}×").replace('.', ",");
+        let label = ui.label(egui::RichText::new(value).monospace().small());
+        let thickness = ui.text_style_height(&egui::TextStyle::Body).max(17.0);
+        let response = ui
+            .allocate_ui_with_layout(
+                egui::vec2(thickness, 67.0),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().slider_width = 67.0;
+                    ui.spacing_mut().interact_size.y = thickness;
+                    let slider = egui::Slider::new(zoom, 1.0..=5.0)
+                        .vertical()
+                        .show_value(false)
+                        .trailing_fill(true);
+                    ui.add_enabled(enabled, slider)
+                        .labelled_by(label.id)
+                        .on_hover_text("Zoom de l’image · 1× à 5×")
+                },
+            )
+            .inner;
+        icons::emblem_sized(ui, Icon::Resolution, 22.0);
+        response
+    })
+    .inner
+}
+
+fn control_card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color.gamma_multiply(0.83))
+        .corner_radius(14)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            contents(ui);
+        });
+}
+
+fn control_label(ui: &mut egui::Ui, icon: Icon, label: &str) {
+    ui.horizontal(|ui| {
+        icons::emblem_sized(ui, icon, 24.0);
+        ui.label(egui::RichText::new(label).strong());
+    });
+}
+
+fn connection_badge(ui: &mut egui::Ui, status: &str, resolution: &str, dot: Color32) {
+    let painter = ui.painter();
+    let status = painter.layout_no_wrap(
+        status.to_owned(),
+        egui::FontId::proportional(12.5),
+        ui.visuals().strong_text_color(),
+    );
+    let dimensions = painter.layout_no_wrap(
+        resolution.to_owned(),
+        egui::FontId::monospace(11.0),
+        ui.visuals().weak_text_color(),
+    );
+    let width = 36.0 + status.size().x + dimensions.size().x;
+    if width > ui.available_width() {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 25.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 12, ui.visuals().panel_fill.gamma_multiply(0.76));
+    let center = egui::pos2(rect.left() + 12.0, rect.center().y);
+    painter.circle_filled(center, 5.1, dot.gamma_multiply(0.22));
+    painter.circle_filled(center, 2.8, dot);
+    let label = rect.left() + 23.0;
+    let numeric = label + status.size().x + 6.0;
+    let mid = rect.center().y;
+    painter.galley(
+        egui::pos2(label, mid - status.size().y * 0.5),
+        status,
+        ui.visuals().text_color(),
+    );
+    painter.galley(
+        egui::pos2(numeric, mid - dimensions.size().y * 0.5),
+        dimensions,
+        ui.visuals().weak_text_color(),
+    );
+}
+
+fn tool_row(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+    selected: bool,
+) -> egui::Response {
+    let button = icons::named_button(ui, icon, label)
+        .selected(selected)
+        .min_size(egui::vec2(ui.available_width(), 37.0));
+    ui.add_enabled(enabled, button)
+}
+
+fn percent_slider<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    label: &str,
+) {
+    let percent = if N::INTEGRAL {
+        value.to_f64()
+    } else {
+        value.to_f64() * 100.0
+    };
+    let title = ui
+        .allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 20.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let title = ui.label(label);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{percent:.0} %"))
+                            .monospace()
+                            .color(icons::ACCENT),
+                    );
+                });
+                title
+            },
+        )
+        .inner;
+    ui.scope(|ui| {
+        let width = (ui.available_width() - 8.0).max(12.0);
+        let spacing = ui.spacing_mut();
+        spacing.slider_width = width;
+        spacing.interact_size.y = 21.0;
+        ui.add(
+            egui::Slider::new(value, range)
+                .show_value(false)
+                .trailing_fill(true),
+        )
+        .labelled_by(title.id);
+    });
+    ui.add_space(4.0);
+}
+
+fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, label: &str) {
+    ui.add(egui::Slider::new(value, range).text(label));
+}
+
+fn choices<T: Copy + PartialEq, const N: usize>(
+    ui: &mut egui::Ui,
+    id: &str,
+    value: &mut T,
+    options: [(T, &str); N],
+) {
+    let label = options
+        .iter()
+        .find(|(v, _)| v == value)
+        .map_or("Choisir", |(_, text)| *text);
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            for (option, label) in options {
+                ui.selectable_value(value, option, label);
+            }
+        });
+}
+
+fn texture(
+    ctx: &Context,
+    existing: Option<TextureHandle>,
+    name: &str,
+    source: &RgbaImage,
+) -> TextureHandle {
+    let limit = ctx.input(|input| input.max_texture_side) as u32;
+    let limited;
+    let image = if source.width().max(source.height()) > limit {
+        limited = image::imageops::thumbnail(source, limit, limit);
+        &limited
+    } else {
+        source
+    };
+    let data = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    if let Some(mut existing) = existing {
+        existing.set(data, egui::TextureOptions::LINEAR);
+        existing
+    } else {
+        ctx.load_texture(name, data, egui::TextureOptions::LINEAR)
+    }
+}
+
+fn backdrop(ctx: &Context, has_image: bool) {
+    let rect = ctx.screen_rect();
+    if !rect.is_positive() {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    painter.rect_filled(rect, 0, stage_color(ctx));
+    let id = egui::Id::new(("mandalens-backdrop", has_image));
+    let stored = ctx.data(|data| data.get_temp::<TextureHandle>(id));
+    let texture = stored.or_else(|| {
+        let bytes: &[u8] = if has_image {
+            include_bytes!("../assets/mandalens-apercu.jpg")
+        } else {
+            include_bytes!("../assets/mandalens-accueil.jpg")
+        };
+        let pixels = image::load_from_memory(bytes).ok()?.into_rgba8();
+        let handle = texture(
+            ctx,
+            None,
+            if has_image {
+                "Fond aperçu"
+            } else {
+                "Fond accueil"
+            },
+            &pixels,
+        );
+        ctx.data_mut(|data| data.insert_temp(id, handle.clone()));
+        Some(handle)
+    });
+    if let Some(texture) = texture {
+        let image = texture.size_vec2();
+        let scale = (rect.width() / image.x).max(rect.height() / image.y);
+        let uv_size = rect.size() / (image * scale);
+        let uv = Rect::from_center_size(Pos2::new(0.5, 0.5), uv_size);
+        painter.image(
+            texture.id(),
+            rect,
+            uv,
+            if has_image {
+                Color32::from_white_alpha(46)
+            } else {
+                Color32::from_white_alpha(156)
+            },
+        );
+    }
+}
+
+fn focus_frame(painter: &egui::Painter, rect: Rect) {
+    if rect.width().min(rect.height()) < 48.0 {
+        return;
+    }
+    let depth = 13.0;
+    for (corner, x, y) in [
+        (rect.left_top(), 1.0, 1.0),
+        (rect.right_top(), -1.0, 1.0),
+        (rect.left_bottom(), 1.0, -1.0),
+        (rect.right_bottom(), -1.0, -1.0),
+    ] {
+        let path = [
+            corner + egui::vec2(0.0, y * depth),
+            corner + egui::vec2(x * 3.0, y * 3.0),
+            corner + egui::vec2(x * depth, 0.0),
+        ];
+        painter.add(egui::Shape::line(
+            path.to_vec(),
+            egui::Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(31, 112, 182, 70)),
+        ));
+        painter.add(egui::Shape::line(
+            path.to_vec(),
+            egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(113, 219, 255, 155)),
+        ));
+    }
+}
+fn chrome(ctx: &Context, horizontal: i8, vertical: i8) -> egui::Frame {
+    let visuals = ctx.style().visuals.clone();
+    egui::Frame::new()
+        .fill(visuals.panel_fill)
+        .stroke(visuals.widgets.noninteractive.bg_stroke)
+        .inner_margin(egui::Margin::symmetric(horizontal, vertical))
+}
+
+fn backdrop_panel_fill(ctx: &Context) -> Color32 {
+    let visuals = &ctx.style().visuals;
+    let [r, g, b, _] = visuals.panel_fill.to_array();
+    Color32::from_rgba_unmultiplied(r, g, b, if visuals.dark_mode { 176 } else { 222 })
+}
+
+fn stage_color(ctx: &Context) -> Color32 {
+    if ctx.style().visuals.dark_mode {
+        Color32::from_rgb(4, 10, 20)
+    } else {
+        Color32::from_rgb(218, 234, 247)
+    }
+}
+
+fn primary(label: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(label.to_owned())
+            .color(Color32::from_rgb(5, 24, 43))
+            .strong(),
+    )
+    .fill(crate::icons::ACCENT)
+    .min_size(egui::vec2(80.0, 32.0))
+}
+
+fn title_drag(ctx: &Context, response: egui::Response) {
+    let response = response.on_hover_cursor(egui::CursorIcon::Grab);
+    let id = response.id.with("capture-déplacement");
+    let (maximized, outer, inner, pressed) = ctx.input(|i| {
+        let view = i.viewport();
+        (
+            view.maximized.unwrap_or(false),
+            view.outer_rect,
+            view.inner_rect,
+            i.pointer.press_origin(),
+        )
+    });
+    if response.double_clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        return;
+    }
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        if maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        } else if let (Some(outer), Some(inner), Some(pressed)) = (outer, inner, pressed) {
+            let pointer = inner.min + pressed.to_vec2();
+            ctx.data_mut(|data| data.insert_temp(id, outer.min - pointer));
+        }
+    }
+    if response.dragged_by(egui::PointerButton::Primary) || response.drag_stopped() {
+        let anchor = ctx.data(|data| data.get_temp::<egui::Vec2>(id));
+        if let Some(anchor) = anchor {
+            // GetCursorPos is independent of the window coordinate system as the window moves.
+            let mut point = windows::Win32::Foundation::POINT::default();
+            // SAFETY: point is a live writable POINT for this call.
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.is_ok()
+            {
+                let scale = ctx.pixels_per_point();
+                let cursor = Pos2::new(point.x as f32 / scale, point.y as f32 / scale);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(cursor + anchor));
+            }
+        } else if !maximized && response.dragged() {
+            if let (Some(outer), Some(inner), Some(cursor)) =
+                (outer, inner, response.interact_pointer_pos())
+            {
+                ctx.data_mut(|data| {
+                    data.insert_temp(id, outer.min - (inner.min + cursor.to_vec2()))
+                });
+            }
+        }
+    }
+    if response.drag_stopped() {
+        ctx.data_mut(|data| data.remove::<egui::Vec2>(id));
+    }
+}
+
+fn brand(ui: &mut egui::Ui) -> egui::Response {
+    let mark = ui
+        .horizontal(|ui| {
+            crate::icons::brand_mark(ui, 38.0);
+            let mut title = egui::text::LayoutJob::default();
+            for (text, color) in [
+                ("Manda", ui.visuals().text_color()),
+                ("Lens", crate::icons::ACCENT),
+            ] {
+                title.append(
+                    text,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(22.0),
+                        color,
+                        ..Default::default()
+                    },
+                );
+            }
+            ui.label(title);
+        })
+        .response;
+    ui.interact(
+        mark.rect,
+        ui.id().with("titre-déplaçable"),
+        egui::Sense::click_and_drag(),
+    )
+}
+
+fn theme(ctx: &Context, light: bool) {
+    let (theme, mut visuals, panel, surface, hover, line, text, accent) = if light {
+        (
+            egui::Theme::Light,
+            egui::Visuals::light(),
+            [240, 248, 255],
+            [227, 240, 254],
+            [195, 230, 249],
+            [163, 193, 218],
+            [16, 40, 64],
+            [0, 92, 140],
+        )
+    } else {
+        (
+            egui::Theme::Dark,
+            egui::Visuals::dark(),
+            [8, 16, 29],
+            [14, 28, 46],
+            [20, 43, 67],
+            [31, 60, 86],
+            [224, 243, 252],
+            [82, 204, 255],
+        )
+    };
+    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    visuals.panel_fill = rgb(panel);
+    visuals.window_fill = rgb(panel);
+    visuals.extreme_bg_color = rgb(surface);
+    visuals.faint_bg_color = rgb(surface);
+    visuals.window_corner_radius = 16.into();
+    visuals.menu_corner_radius = 11.into();
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, rgb(line));
+    visuals.selection.bg_fill = if light {
+        rgb(hover)
+    } else {
+        Color32::from_rgb(11, 69, 102)
+    };
+    visuals.selection.stroke = egui::Stroke::new(1.5_f32, rgb(accent));
+    visuals.hyperlink_color = rgb(accent);
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.bg_fill = rgb(surface);
+        widget.weak_bg_fill = rgb(surface);
+        widget.bg_stroke = egui::Stroke::new(1.0_f32, rgb(line));
+        widget.fg_stroke.color = rgb(text);
+        widget.corner_radius = 9.into();
+    }
+    visuals.widgets.hovered.bg_fill = rgb(hover);
+    visuals.widgets.hovered.weak_bg_fill = rgb(hover);
+    visuals.widgets.hovered.bg_stroke.color = rgb(accent);
+    visuals.widgets.active.bg_fill = visuals.selection.bg_fill;
+    visuals.widgets.active.weak_bg_fill = visuals.selection.bg_fill;
+    visuals.widgets.active.bg_stroke.color = rgb(accent);
+    ctx.set_theme(theme);
+    ctx.set_visuals_of(theme, visuals);
+    ctx.style_mut_of(theme, |style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.interact_size.y = 30.0;
+        style.spacing.button_padding = egui::vec2(6.0, 4.0);
+        style.spacing.slider_width = 98.0;
+    });
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_uses_the_whole_viewport_without_chrome_and_escape_restores_the_drawer() {
+        let ctx = Context::default();
+        let mut app = App::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            Options {
+                fullscreen: true,
+                portable: true,
+                ..Options::default()
+            },
+        );
+        app.dir = None;
+        app.cfg.toolbar_collapsed = false;
+        app.pane = Some(Pane::Android);
+        app.last_pane = Pane::Android;
+        let image = ctx.load_texture(
+            "image de test plein écran",
+            egui::ColorImage::new([160, 90], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        app.before = Some(image.clone());
+        app.after = Some(image.clone());
+        let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let mut frame = eframe::Frame::_new_kittest();
+        let presented = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        );
+        assert!(presented.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Mesh(mesh)
+                if mesh.texture_id == image.id() && mesh.calc_bounds() == viewport)
+        }));
+        assert!(!presented
+            .shapes
+            .iter()
+            .any(|shape| matches!(shape.shape, egui::Shape::Text(_))));
+
+        let normal = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        );
+        assert!(!app.fullscreen);
+        assert!(app.pane == Some(Pane::Android));
+        assert!(normal.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::Fullscreen(false))));
+    }
+
+    #[test]
+    fn old_live_modes_keep_the_users_framing_and_intensity_when_migrated() {
+        for id in ["hd-auto", "hd-direct", "hd-live-x2"] {
+            let mut cfg = Config {
+                profile: id.into(),
+                filters: Settings {
+                    intensity: 62,
+                    rotation_degrees: 112,
+                    zoom: 1.8,
+                    natural_paper: true,
+                    fusion_frames: 4,
+                    ..Settings::default()
+                },
+                ..Config::default()
+            };
+            migrate_quality_profile(&mut cfg);
+            assert_eq!(cfg.profile, DIRECT_PROFILE);
+            assert!(cfg.filters.direct_net);
+            assert!(!cfg.filters.natural_paper);
+            assert_eq!(cfg.filters.fusion_frames, 0);
+            assert_eq!(cfg.filters.intensity, 62);
+            assert_eq!(cfg.filters.rotation_angle(), 112);
+            assert_eq!(cfg.filters.zoom, 1.8);
+            assert!(pipeline::profile(id).unwrap().direct_net);
+        }
+    }
+
+    #[test]
+    fn usb_guide_and_rotation_buttons_fit_a_narrow_panel() {
+        let ctx = Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(254.0, 470.0));
+        let mut angle = 37;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    usb_setup_guide(ui);
+                    rotation_dial(ui, &mut angle);
+                });
+            },
+        );
+        for label in [
+            "Débogage USB",
+            "Activer le mode développeur",
+            "Activer le débogage USB",
+            "Autoriser ce PC",
+            "37°",
+        ] {
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        text.galley.text() == label
+                            && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                    } else {
+                        false
+                    }
+                }),
+                "{label}"
+            );
+        }
+        assert_eq!(angle, 37);
+    }
+
+    #[test]
+    fn pressing_an_active_quality_mode_returns_to_original_with_the_same_framing() {
+        for (id, _, _, _) in QUALITY_MODES {
+            let mut cfg = Config {
+                filters: Settings {
+                    zoom: 1.8,
+                    rotation_degrees: 37,
+                    intensity: 65,
+                    ..Settings::default()
+                },
+                ..Config::default()
+            };
+            change_quality_profile(&mut cfg, id);
+            assert_eq!(cfg.profile, id);
+            cfg.filters.sharpen = 0.8;
+            cfg.comparison = Comparison::Separateur;
+            change_quality_profile(&mut cfg, id);
+            assert_eq!(cfg.profile, "original");
+            assert_eq!(cfg.comparison, Comparison::Amelioree);
+            assert_eq!(
+                cfg.filters,
+                Settings {
+                    zoom: 1.8,
+                    rotation_degrees: 37,
+                    intensity: 65,
+                    ..Settings::default()
+                }
+            );
+            change_quality_profile(&mut cfg, id);
+            assert_eq!(cfg.profile, id);
+        }
+    }
+
+    #[test]
+    fn rotation_dial_measures_degrees_clockwise_from_the_top() {
+        assert_eq!(angle_at(egui::vec2(0.0, -1.0)), 0);
+        assert_eq!(angle_at(egui::vec2(1.0, 0.0)), 90);
+        assert_eq!(angle_at(egui::vec2(0.0, 1.0)), 180);
+        assert_eq!(angle_at(egui::vec2(-1.0, 0.0)), 270);
+        let rad = 359.0_f32.to_radians();
+        assert_eq!(angle_at(egui::vec2(rad.sin(), -rad.cos())), 359);
+    }
+
+    #[test]
+    fn chevron_sits_to_the_left_of_minimize_without_a_header_background() {
+        for expanded in [true, false] {
+            let ctx = Context::default();
+            let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(760.0, 480.0));
+            for pass in 0..2 {
+                let mut chevron = Rect::NOTHING;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let open = if expanded { 1.0 } else { 0.0 };
+                        chevron = header_bar(ctx, !expanded, open, |_| {}).rect;
+                        if expanded {
+                            assert!(ctx.available_rect().top() <= 61.0);
+                        } else {
+                            assert_eq!(ctx.available_rect(), viewport);
+                        }
+                    },
+                );
+                if pass == 0 && !expanded {
+                    continue;
+                }
+                assert!(viewport.contains_rect(chevron));
+                let minimize = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == "−" => {
+                            Some(text.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .expect("Le bouton Réduire reste visible");
+                assert!(chevron.right() < minimize.left());
+                assert!(minimize.center().x - chevron.center().x < 55.0);
+                assert!(!output.shapes.iter().any(|shape|
+                    matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect.width() > 700.0 && rect.fill != Color32::TRANSPARENT)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn backdrop_covers_window_and_welcome_ignores_the_tools_gutter() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 580.0));
+        let ctx = Context::default();
+        for pass in 0..2 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ctx| {
+                    backdrop(ctx, false);
+                    header_bar(ctx, false, 1.0, |_| {});
+                    tools_column(ctx, |_| {});
+                    let response = centered_welcome(ctx, 240.0, |ui| {
+                        icons::wordmark(ui, 240.0);
+                        ui.add_space(15.0);
+                        let button = welcome_camera_button(ui, true);
+                        if pass == 1 {
+                            assert!(button.enabled());
+                        }
+                    });
+                    if pass == 1 {
+                        assert!((response.rect.center() - viewport.center()).length() < 1.0);
+                    }
+                },
+            );
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Mesh(mesh) if mesh.calc_bounds() == viewport
+            )));
+        }
+    }
+
+    #[test]
+    fn tools_leave_a_separate_column_for_the_camera() {
+        for size in [egui::vec2(540.0, 300.0), egui::vec2(1280.0, 720.0)] {
+            let ctx = Context::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut tool_edge = 0.0_f32;
+                    tools_column(ctx, |ui| {
+                        let icon =
+                            icons::button(ui, Icon::Screen, "Caméra et résolution", true, false);
+                        tool_edge = icon.rect.right();
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let area = ui.available_rect_before_wrap();
+                        let image = projection::fit(area, egui::vec2(1280.0, 720.0));
+                        assert!(tool_edge > 0.0 && tool_edge < area.left());
+                        assert!(image.left() >= area.left());
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_annotation_dock_is_to_the_right_of_the_image() {
+        let ctx = Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(760.0, 480.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut tool_edge = 0.0_f32;
+                header_bar(ctx, false, 1.0, |_| {});
+                annotation_column(ctx, false, |ui| {
+                    let toolbar = Annotations::new().toolbar(ui);
+                    tool_edge = toolbar.rect.left();
+                    assert!(viewport.contains_rect(toolbar.rect));
+                });
+                tools_column(ctx, |_| {});
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let area = ui.available_rect_before_wrap();
+                    let image = projection::fit(area, egui::vec2(1280.0, 720.0));
+                    assert!(area.right() < tool_edge && image.right() <= area.right());
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn vertical_zoom_changes_the_image_zoom_value() {
+        let ctx = Context::default();
+        let mut zoom = 1.0;
+        let mut frame = |events| {
+            let mut bounds = Rect::NOTHING;
+            let mut center = 0.0;
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(44.0, 125.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                center = ui.max_rect().center().x;
+                                bounds = zoom_control(ui, &mut zoom, true).rect;
+                            },
+                        );
+                    });
+                },
+            );
+            assert!((bounds.center().x - center).abs() < 0.5);
+            let icon = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh.calc_bounds()),
+                egui::Shape::Rect(rect) if rect.brush.is_some() => Some(rect.rect),
+                _ => None,
+            });
+            assert!(icon.is_some_and(|rect| {
+                rect.top() >= bounds.bottom() && (rect.center().x - center).abs() < 0.5
+            }));
+            bounds
+        };
+        let bounds = frame(vec![]);
+        assert!(bounds.height() > bounds.width());
+        let pos = egui::pos2(bounds.center().x, bounds.top() + 10.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), click(true)]);
+        frame(vec![click(false)]);
+        assert!(zoom > 3.0 && zoom <= 5.0);
+    }
+
+    #[test]
+    fn simple_settings_labels_fit_and_slider_width_stays_local() {
+        for width in [240.0, 320.0] {
+            let ctx = Context::default();
+            theme(&ctx, false);
+            let mut intensity = 75_u8;
+            let mut grid = 20_u8;
+            let mut light = -0.15_f32;
+            let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 240.0));
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let default_width = ui.spacing().slider_width;
+                        percent_slider(ui, &mut intensity, 0..=100, "Intensité de l’amélioration");
+                        percent_slider(ui, &mut grid, 0..=100, "Visibilité des carreaux");
+                        percent_slider(ui, &mut light, -0.4..=0.45, "Lumière");
+                        assert_eq!(ui.spacing().slider_width, default_width);
+                        let row = tool_row(ui, Icon::Screen, "Caméra et résolution", true, false);
+                        assert!(
+                            viewport.contains_rect(row.rect),
+                            "{:?} dans {viewport:?}",
+                            row.rect
+                        );
+                    });
+                },
+            );
+            for label in [
+                "Intensité de l’amélioration",
+                "Visibilité des carreaux",
+                "Lumière",
+                "75 %",
+                "20 %",
+                "-15 %",
+            ] {
+                assert!(
+                    output.shapes.iter().any(|shape| {
+                        if let egui::Shape::Text(text) = &shape.shape {
+                            text.galley.text() == label
+                                && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                        } else {
+                            false
+                        }
+                    }),
+                    "{label} à {width} px"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod neural_panel_tests {
+    use super::*;
+
+    #[test]
+    fn ultra_hd_completes_on_identical_camera_views_and_a_local_photo() {
+        let raw = Arc::new(RgbaImage::from_fn(384, 288, |x, y| {
+            let value = if (x + y * 2) % 29 < 9 { 62 } else { 212 };
+            image::Rgba([value, value, value, 255])
+        }));
+        let mut fusion = crate::fusion_hd::FusionHd::default();
+        let burst = crate::ultra::Burst::new(4, Instant::now());
+        let views = vec![Arc::clone(&raw); 4];
+        let (base, used) = views.iter().fold((RgbaImage::new(0, 0), 0), |_, view| {
+            fusion.push(view, burst.target)
+        });
+        assert!(burst.ready(used, Instant::now()));
+        let settings = Settings::default();
+        let (output, method, doubled) = enhance_ultra_output(&raw, base, &views, &settings, None);
+        assert!(doubled);
+        assert!(method.contains("contours"));
+        assert_eq!(output.dimensions(), (768, 576));
+
+        let local = image::imageops::thumbnail(raw.as_ref(), 96, 72);
+        let (output, method, doubled) =
+            enhance_ultra_output(&local, local.clone(), &[], &settings, None);
+        assert!(doubled);
+        assert!(method.contains("neuronal"));
+        assert_eq!(output.dimensions(), (192, 144));
+        assert_ne!(output, crate::sr::bicubic(&local, crate::sr::Model::Fsrcnn));
+    }
+
+    #[test]
+    #[ignore = "Utilise les modèles et le runtime du portable"]
+    fn restores_then_upscales_the_same_image() {
+        let source = Arc::new(RgbaImage::from_fn(64, 48, |x, y| {
+            let v = (110 + (x * 7 + y * 11) % 87) as u8;
+            image::Rgba([v, v, v, 255])
+        }));
+        let (restored, status) = crate::restoration::Restorer::default().apply(
+            crate::restoration::Model::NafNet,
+            Engine::Cpu,
+            &source,
+            Instant::now(),
+            true,
+        );
+        let (restored, _, _) = restored.unwrap_or_else(|| panic!("{status:?}"));
+        assert_eq!(restored.dimensions(), source.dimensions());
+        assert_ne!(restored, *source);
+        let model = crate::sr::Model::Fsrcnn;
+        let (result, _) = upscale(&restored, model, None).unwrap();
+        assert_eq!(result.dimensions(), (128, 96));
+        assert_ne!(result, crate::sr::bicubic(&restored, model));
+    }
+}
