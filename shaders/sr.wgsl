@@ -35,5 +35,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (activation == 1u) { value = 0.0; }
         if (activation == 2u) { value *= bitcast<f32>(params[6u + cout + channel]); }
     }
+    if (activation == 3u) { value = tanh(clamp(value, -10.0, 10.0)); }
     dest[index] = value;
 }

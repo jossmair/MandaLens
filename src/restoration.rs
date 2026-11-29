@@ -23,6 +23,10 @@ pub enum Model {
     FseNet,
     Tsrn,
     TextGestalt,
+    DocumentDenoise,
+    HurrDeblur,
+    UvDoc,
+    Span,
 }
 
 impl Model {
@@ -35,6 +39,10 @@ impl Model {
             Self::FseNet => "FSENet · ombres du papier",
             Self::Tsrn => "TSRN · texte expérimental",
             Self::TextGestalt => "Text Gestalt · texte expérimental",
+            Self::DocumentDenoise => "Document Denoising BC16",
+            Self::HurrDeblur => "HurrDeBlur · traits flous",
+            Self::UvDoc => "UVDoc",
+            Self::Span => "SPAN ×2",
         }
     }
 
@@ -47,6 +55,10 @@ impl Model {
             Self::FseNet => "fsenet.onnx",
             Self::Tsrn => "tsrn.onnx",
             Self::TextGestalt => "text-gestalt.onnx",
+            Self::DocumentDenoise => "doc-unet-bc16.onnx",
+            Self::HurrDeblur => "hurr-deblur.onnx",
+            Self::UvDoc => "uvdoc.onnx",
+            Self::Span => "span-x2.onnx",
         }
     }
 
@@ -169,7 +181,18 @@ impl Restorer {
         } else {
             (Arc::clone(source), received)
         };
-        let result = self.run_full(model, engine, &reference);
+        let result = self.run_full(model, engine, &reference).or_else(|error| {
+            if engine != Engine::Cpu
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|(_, _, _, provider)| *provider == "DirectML")
+            {
+                self.run_full(model, Engine::Cpu, &reference)
+            } else {
+                Err(error)
+            }
+        });
         if temporal {
             self.frames.pop_front();
         }
@@ -202,6 +225,37 @@ impl Restorer {
         engine: Engine,
         source: &RgbaImage,
     ) -> Result<(RgbaImage, &'static str, Duration), String> {
+        if model == Model::UvDoc {
+            let scale = (1600.0 / f64::from(source.width().max(source.height()))).min(1.0);
+            let w = (f64::from(source.width()) * scale).round().max(16.0) as u32;
+            let h = (f64::from(source.height()) * scale).round().max(16.0) as u32;
+            if (w, h) == source.dimensions() {
+                return self.run(model, engine, source);
+            }
+            let reduced = imageops::resize(source, w, h, imageops::FilterType::Triangle);
+            return self.run(model, engine, &reduced);
+        }
+        if model == Model::Span {
+            let start = Instant::now();
+            let mut provider = "CPU";
+            let result = crate::tiles::process(source, 2, 192, 24, |tile| {
+                let (output, backend, _) = self.run(model, engine, tile)?;
+                provider = backend;
+                Ok(output)
+            })?;
+            let mut bounded = crate::sr::bicubic(source, crate::sr::Model::Span);
+            use rayon::prelude::*;
+            bounded
+                .par_chunks_exact_mut(4)
+                .zip(result.par_chunks_exact(4))
+                .for_each(|(pixel, model)| {
+                    for c in 0..3 {
+                        let delta = (i16::from(model[c]) - i16::from(pixel[c])).clamp(-16, 16);
+                        pixel[c] = (i16::from(pixel[c]) + delta * 3 / 4).clamp(0, 255) as u8;
+                    }
+                });
+            return Ok((bounded, provider, start.elapsed()));
+        }
         if u64::from(source.width()) * u64::from(source.height()) <= 1_048_576 || model.is_text() {
             return self.run(model, engine, source);
         }
@@ -261,6 +315,7 @@ impl Restorer {
         let alignment = match model {
             Model::FastDvdNet => 4,
             Model::FseNet => 32,
+            Model::UvDoc => 1,
             _ => 16,
         };
         let aligned = |v: u32| v.div_ceil(alignment) * alignment;
@@ -288,7 +343,8 @@ impl Restorer {
             } else {
                 frame
             };
-            for channel in 0..3 {
+            for i in 0..3 {
+                let channel = if model == Model::UvDoc { 2 - i } else { i };
                 for y in 0..h {
                     for x in 0..w {
                         data.push(
@@ -321,7 +377,11 @@ impl Restorer {
         if plane == 0 || plane > 12_000_000 || values.len() < plane as usize * 3 {
             return Err("Sortie ONNX hors limites".into());
         }
-        if !model.is_text() && (out_w, out_h) != (w, h) {
+        let scale = if model == Model::Span { 2 } else { 1 };
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err("Sortie ONNX invalide".into());
+        }
+        if !model.is_text() && (out_w, out_h) != (w * scale, h * scale) {
             return Err("Dimensions de sortie inattendues".into());
         }
         let raw = RgbaImage::from_fn(out_w, out_h, |x, y| {
@@ -341,9 +401,12 @@ impl Restorer {
         } else if resize {
             imageops::resize(&raw, source_w, source_h, imageops::FilterType::CatmullRom)
         } else {
-            imageops::crop_imm(&raw, 0, 0, source_w, source_h).to_image()
+            imageops::crop_imm(&raw, 0, 0, source_w * scale, source_h * scale).to_image()
         };
-        let factor = if model.is_text() { 2 } else { 1 };
+        if model == Model::UvDoc {
+            return Ok((restored, provider, start.elapsed()));
+        }
+        let factor = if model.is_text() { 2 } else { scale };
         for (x, y, pixel) in restored.enumerate_pixels_mut() {
             pixel[3] = source.get_pixel(x / factor, y / factor)[3];
         }
@@ -381,6 +444,34 @@ fn open(model: Model, engine: Engine) -> Result<(Model, Engine, Session, &'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Nécessite UVDoc, SPAN, BC16 et ONNX Runtime"]
+    fn runs_new_document_models_at_odd_dimensions() {
+        let mut worker = Restorer::default();
+        let image = Arc::new(RgbaImage::from_fn(257, 193, |x, y| {
+            let value = if (y + x / 37) % 21 < 2 { 72 } else { 234 };
+            image::Rgba([value, value, value, 255])
+        }));
+        for (model, scale) in [
+            (Model::DocumentDenoise, 1),
+            (Model::HurrDeblur, 1),
+            (Model::UvDoc, 1),
+            (Model::Span, 2),
+        ] {
+            assert!(model.installed(), "{}", model.name());
+            let (result, status) = worker.apply(model, Engine::Cpu, &image, Instant::now(), true);
+            println!("{status:?}");
+            let (output, ..) = result.unwrap_or_else(|| panic!("{status:?}"));
+            assert_eq!(output.dimensions(), (257 * scale, 193 * scale));
+            assert!(output.pixels().all(|p| p[3] == 255));
+            if scale == 1 {
+                assert_ne!(output, *image);
+            } else {
+                assert_ne!(output, crate::sr::bicubic(&image, crate::sr::Model::Span));
+            }
+        }
+    }
 
     #[test]
     #[ignore = "Nécessite les modèles ONNX et leur runtime Windows"]

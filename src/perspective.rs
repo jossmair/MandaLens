@@ -21,30 +21,39 @@ pub fn detect(image: &RgbaImage) -> Option<Corners> {
         return None;
     }
     let luminance = |x, y| crate::pipeline::luma(&small[(x, y)].0);
-    let mut edges = [
-        luminance(0, 0),
-        luminance(w - 1, 0),
-        luminance(w - 1, h - 1),
-        luminance(0, h - 1),
-    ];
-    edges.sort_unstable();
-    let edge = (u16::from(edges[1]) + u16::from(edges[2])) / 2;
-    let interior = u16::from(luminance(w / 2, h / 2));
-    if interior < edge + 30 {
-        return None;
-    }
-    let threshold = ((interior + edge) / 2) as u8;
-    let mut extrema = [f32::INFINITY; 4];
-    let mut corners = FRAME;
-    let mut found = 0;
+    let mut border = (0..w)
+        .flat_map(|x| [luminance(x, 0), luminance(x, h - 1)])
+        .chain((1..h - 1).flat_map(|y| [luminance(0, y), luminance(w - 1, y)]))
+        .collect::<Vec<_>>();
+    let middle = border.len() / 2;
+    let background = *border.select_nth_unstable(middle).1;
+    let mut candidates = vec![false; (w * h) as usize];
     for y in 1..h - 1 {
         for x in 1..w - 1 {
-            if [(x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
-                .iter()
-                .any(|&(x, y)| luminance(x, y) < threshold)
-            {
-                continue;
-            }
+            let [r, g, b, _] = small[(x, y)].0;
+            candidates[(y * w + x) as usize] = luminance(x, y)
+                >= background.saturating_add(25).max(105)
+                && r.max(g).max(b) - r.min(g).min(b) < 48;
+        }
+    }
+    let mut queue = Vec::new();
+    let mut best = None;
+    let mut best_count = 0;
+    for start in 0..candidates.len() {
+        if !candidates[start] {
+            continue;
+        }
+        candidates[start] = false;
+        queue.clear();
+        queue.push(start);
+        let mut head = 0;
+        let mut extrema = [f32::INFINITY; 4];
+        let mut corners = FRAME;
+        let mut border_hits = 0;
+        while let Some(&index) = queue.get(head) {
+            head += 1;
+            let (x, y) = (index as u32 % w, index as u32 / w);
+            border_hits += usize::from(x == 1 || y == 1 || x == w - 2 || y == h - 2);
             let (u, v) = (x as f32 / (w - 1) as f32, y as f32 / (h - 1) as f32);
             for (i, score) in [u + v, v - u, -u - v, u - v].into_iter().enumerate() {
                 if score < extrema[i] {
@@ -52,15 +61,58 @@ pub fn detect(image: &RgbaImage) -> Option<Corners> {
                     corners[i] = [u, v];
                 }
             }
-            found += 1;
+            for next in [index - 1, index + 1, index - w as usize, index + w as usize] {
+                if candidates[next] {
+                    candidates[next] = false;
+                    queue.push(next);
+                }
+            }
+        }
+        let count = queue.len();
+        if count <= best_count || border_hits > (w.min(h) / 10) as usize || !valid(corners) {
+            continue;
+        }
+        let [a, b, c, d] = corners;
+        let area = ((b[0] - d[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - d[1])).abs() * 0.5;
+        let fill = count as f32 / (w * h) as f32 / area;
+        if (0.14..=0.91).contains(&area) && (0.74..=1.14).contains(&fill) {
+            best = Some(corners);
+            best_count = count;
         }
     }
-    if found < w * h / 14 || found > 9 * w * h / 10 || !valid(corners) {
-        return None;
+    best
+}
+
+#[derive(Default)]
+pub struct Detector {
+    checked: Option<std::time::Instant>,
+    candidate: Option<Corners>,
+    confirmed: Option<Corners>,
+}
+
+impl Detector {
+    pub fn update(&mut self, image: &RgbaImage, stamp: std::time::Instant) -> Option<Corners> {
+        if self
+            .checked
+            .is_none_or(|t| stamp.saturating_duration_since(t).as_millis() >= 170)
+        {
+            self.checked = Some(stamp);
+            let measured = detect(image);
+            let close = |a: Corners, b: Corners| {
+                a.iter()
+                    .flatten()
+                    .zip(b.iter().flatten())
+                    .all(|(a, b)| (a - b).abs() <= 0.023)
+            };
+            self.confirmed = match (self.confirmed, self.candidate, measured) {
+                (Some(stable), _, Some(new)) if close(stable, new) => Some(stable),
+                (_, Some(previous), Some(new)) if close(previous, new) => Some(new),
+                _ => None,
+            };
+            self.candidate = measured;
+        }
+        self.confirmed
     }
-    let [a, b, c, d] = corners;
-    let area = ((b[0] - d[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - d[1])).abs() * 0.5;
-    (area > 0.14).then_some(corners)
 }
 
 pub fn rectify(source: &RgbaImage, corners: Corners) -> Option<RgbaImage> {
@@ -146,6 +198,34 @@ mod tests {
         assert!(result.width() < src.width());
         assert!(result.height() < src.height());
         assert_eq!(result[(result.width() / 2, result.height() / 2)][0], 232);
+    }
+
+    #[test]
+    fn ignores_a_disconnected_highlight_and_waits_for_stability() {
+        use std::time::{Duration, Instant};
+        let src = RgbaImage::from_fn(160, 100, |x, y| {
+            let paper = (17..83).contains(&y) && (24..128).contains(&x);
+            let glare = (6..18).contains(&x) && (5..16).contains(&y);
+            let value = if paper {
+                142 + x as u8 / 2
+            } else if glare {
+                253
+            } else {
+                52
+            };
+            Rgba([value, value, value, 255])
+        });
+        let mut detector = Detector::default();
+        let t = Instant::now();
+        assert!(detector.update(&src, t).is_none());
+        let corners = detector
+            .update(&src, t + Duration::from_millis(200))
+            .unwrap();
+        assert!(corners[0][0] >= 0.14 && corners[0][1] >= 0.16);
+        let blank = RgbaImage::from_pixel(160, 100, Rgba([52, 52, 52, 255]));
+        assert!(detector
+            .update(&blank, t + Duration::from_millis(400))
+            .is_none());
     }
 
     #[test]

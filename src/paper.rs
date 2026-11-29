@@ -35,18 +35,62 @@ pub fn keep_ink(source: &RgbaImage, corrected: &mut RgbaImage) {
         });
 }
 
+/// Retain fine coloured and high-contrast strokes when blending a denoising prediction.
+pub fn protect_strokes(raw: &RgbaImage, prediction: &mut RgbaImage) {
+    if raw.dimensions() != prediction.dimensions() {
+        return;
+    }
+    let (w, h) = raw.dimensions();
+    let neighbours = [(0, 1), (1, 0), (0, -1), (-1, 0)];
+    prediction
+        .par_chunks_exact_mut(4)
+        .enumerate()
+        .for_each(|(index, pixel)| {
+            let (x, y) = (index as u32 % w, index as u32 / w);
+            let source = &raw[(x, y)].0;
+            let l = luma(source);
+            let local = neighbours
+                .iter()
+                .map(|&(dx, dy)| {
+                    luma(
+                        &raw[(
+                            x.saturating_add_signed(dx).min(w - 1),
+                            y.saturating_add_signed(dy).min(h - 1),
+                        )]
+                            .0,
+                    )
+                })
+                .max()
+                .unwrap_or(l);
+            let colour = source[..3].iter().max().unwrap() - source[..3].iter().min().unwrap();
+            let protection = f32::from(colour.max(local.saturating_sub(l)));
+            let mix = (0.62 - 0.02 * protection).clamp(0.08, 0.62);
+            for c in 0..3 {
+                let shift = (f32::from(pixel[c]) - f32::from(source[c])).clamp(-16.0, 16.0);
+                pixel[c] = (f32::from(source[c]) + shift * mix)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            pixel[3] = source[3];
+        });
+}
+
 /// Estimate paper colour from the bright pixels in each neighbourhood. Ink and
 /// grid lines take up a small fraction of each tile and stay out of the estimate.
 pub fn improve(image: &mut RgbaImage) {
-    correct(image, false);
+    correct(image, 1.0);
 }
 
 /// Balance uneven illumination toward the page's own brighter paper tone.
 pub fn natural(image: &mut RgbaImage) {
-    correct(image, true);
+    correct(image, 0.0);
 }
 
-fn correct(image: &mut RgbaImage, natural: bool) {
+pub fn notebook(image: &mut RgbaImage, page_detected: bool) {
+    correct(image, if page_detected { 1.0 } else { 0.20 });
+}
+
+fn correct(image: &mut RgbaImage, whitening: f32) {
     let (width, height) = image.dimensions();
     if width == 0 || height == 0 {
         return;
@@ -95,7 +139,7 @@ fn correct(image: &mut RgbaImage, natural: bool) {
         }
     }
 
-    let target = if natural {
+    let target = if whitening < 1.0 {
         let mut levels = paper
             .iter()
             .map(|p| 0.212 * p[0] + 0.715 * p[1] + 0.073 * p[2])
@@ -103,7 +147,7 @@ fn correct(image: &mut RgbaImage, natural: bool) {
         let index = levels.len() * 4 / 5;
         *levels.select_nth_unstable_by(index, f32::total_cmp).1
     } else {
-        255.0
+        247.0
     };
     let centres = |coord: usize, count: u32, size: u32| {
         let centre = |i: u32| (i * tile) as f32 + ((size - i * tile).min(tile) - 1) as f32 * 0.5;
@@ -130,19 +174,26 @@ fn correct(image: &mut RgbaImage, natural: bool) {
                 let raw = 0.212 * f32::from(pixel[0])
                     + 0.715 * f32::from(pixel[1])
                     + 0.073 * f32::from(pixel[2]);
-                if natural {
+                let gain = if whitening < 1.0 {
                     let span = local.iter().copied().fold(0., f32::max)
                         - local.iter().copied().fold(255., f32::min);
                     let neutral = ((62. - span) / 36.).clamp(0., 1.);
-                    let gain =
-                        1. + ((target / background.max(64.) - 1.).clamp(-0.12, 0.80)) * neutral;
+                    1. + ((target / background.max(64.) - 1.).clamp(-0.12, 0.80)) * neutral
+                } else {
+                    1.0
+                };
+                if whitening == 0.0 {
                     for c in &mut pixel[..3] {
                         *c = (f32::from(*c) * gain).round() as u8;
                     }
                     continue;
                 }
                 let deficit = background - raw;
-                let darkness = (deficit - 2.5).max(0.0) * (255.0 / background.max(90.0)) * 1.18;
+                let ink = deficit.max(0.0);
+                let darkness = ink
+                    * (target / background.max(100.0)).min(2.10)
+                    * (1.02 + 0.15 * (ink / 10.0).clamp(0.0, 1.0));
+                let highlight = (-deficit).max(0.0) * 0.42;
                 let weight = ((background - 55.0) / 35.0).clamp(0.0, 1.0);
                 for (i, channel) in pixel[..3].iter_mut().enumerate() {
                     // Remove the paper's colour cast while preserving the ink's own colour.
@@ -152,9 +203,10 @@ fn correct(image: &mut RgbaImage, natural: bool) {
                     } else {
                         0.0
                     };
-                    let corrected = (255.0 - darkness - chroma).clamp(0.0, 255.0);
-                    *channel =
-                        (f32::from(*channel) * (1.0 - weight) + corrected * weight).round() as u8;
+                    let corrected = (247.0 + highlight - darkness - chroma).clamp(0.0, 255.0);
+                    let base = (f32::from(*channel) * gain).min(255.0);
+                    let weight = weight * whitening;
+                    *channel = (base * (1.0 - weight) + corrected * weight).round() as u8;
                 }
             }
         });
@@ -241,8 +293,8 @@ mod tests {
     #[ignore = "Requiert les paires OSR préparées par scripts/prepare-osr.py"]
     fn osr_photos() {
         let folder = std::path::Path::new("target/qa/osr");
-        let mut sums = [0f64; 5];
-        let mut wins = [0; 5];
+        let mut sums = [0f64; 6];
+        let mut wins = [0; 6];
         let mut count = 0;
         let mut n = 0;
         let mut paths: Vec<_> = std::fs::read_dir(folder.join("capture"))
@@ -260,12 +312,15 @@ mod tests {
             improve(&mut out);
             let mut realistic = raw.clone();
             natural(&mut realistic);
-            let mut err = [0f64; 5];
-            for (((r, p), t), photo) in raw
+            let mut fallback = raw.clone();
+            notebook(&mut fallback, false);
+            let mut err = [0f64; 6];
+            for ((((r, p), t), photo), cautious) in raw
                 .pixels()
                 .zip(out.pixels())
                 .zip(truth.pixels())
                 .zip(realistic.pixels())
+                .zip(fallback.pixels())
             {
                 for c in 0..3 {
                     let a = f64::from(r[c]);
@@ -277,6 +332,7 @@ mod tests {
                         a + (b - a) * 0.75,
                         a + (b - a) * 0.5,
                         f64::from(photo[c]),
+                        f64::from(cautious[c]),
                     ]
                     .into_iter()
                     .enumerate()
@@ -285,7 +341,7 @@ mod tests {
                     }
                 }
             }
-            for i in 0..5 {
+            for i in 0..6 {
                 sums[i] += err[i];
                 wins[i] += u32::from(err[i] < err[0]);
             }
@@ -293,10 +349,17 @@ mod tests {
             count += 1;
         }
         println!("{count} photos, echantillons RGB {n}");
-        for i in 0..5 {
+        for i in 0..6 {
             println!(
                 "{} {:.2} dB · {} paires ameliorees",
-                ["brut", "blanc 100", "blanc 75", "blanc 50", "naturel"][i],
+                [
+                    "brut",
+                    "blanc 100",
+                    "blanc 75",
+                    "blanc 50",
+                    "naturel",
+                    "Cahier sans contour"
+                ][i],
                 10. * (255f64.powi(2) * n as f64 / sums[i]).log10(),
                 wins[i]
             );

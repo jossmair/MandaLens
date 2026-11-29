@@ -3,6 +3,7 @@
 mod annotations;
 mod app;
 mod capture;
+mod capture_pdf;
 mod config;
 mod direct;
 mod engine;

@@ -1,5 +1,13 @@
 # Journal des modifications
 
+## 0.17.0
+
+- Cahier HD détecte et redresse la feuille. Il adapte le blanchiment à la présence d’un contour confirmé et préserve le contraste des traits fins.
+- Le panneau A.I. propose FSRCNN ×2, ESPCN ×2, SPAN ×2, UVDoc, HurrDeBlur et le débruitage BC16. Les traitements lourds sont réservés aux images figées.
+- La loupe suit le pointeur. Le cache peut être déplacé dans la fenêtre, en plein écran ou en projection.
+- Le panneau Photo affiche un carrousel de captures, avec copie et export PDF multipage sans compression destructive.
+- Sur les téléphones Android compatibles, le panneau Téléphone peut rechercher automatiquement le meilleur réglage de mise au point pour l’écriture au centre.
+
 ## 0.16.5
 
 - Le plein écran affiche l’image seule avec le rendu de Projection. Échap ou F11 ramène aux commandes.

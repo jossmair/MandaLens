@@ -28,6 +28,7 @@ pub enum Threshold {
 #[serde(default)]
 pub struct Settings {
     pub student_paper: bool,
+    pub auto_document: bool,
     pub intensity: u8,
     pub fusion_frames: u32,
     pub natural_paper: bool,
@@ -80,6 +81,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             student_paper: false,
+            auto_document: true,
             intensity: 100,
             fusion_frames: 0,
             natural_paper: false,
@@ -295,7 +297,23 @@ impl Pipeline {
         gpu: Option<&mut Gpu>,
         engine: Engine,
     ) -> (RgbaImage, bool, Option<String>) {
-        let mut out = src.clone();
+        let settings;
+        let mut page_detected = false;
+        let (mut out, s) =
+            if s.student_paper && s.perspective && s.corners != crate::perspective::FRAME {
+                if let Some(rectified) = crate::perspective::rectify(src, s.corners) {
+                    page_detected = true;
+                    settings = Settings {
+                        perspective: false,
+                        ..s.clone()
+                    };
+                    (rectified, &settings)
+                } else {
+                    (src.clone(), s)
+                }
+            } else {
+                (src.clone(), s)
+            };
         self.exposure_stabilizer.apply(&mut out, s.anti_flicker);
         self.fusion.apply(&mut out, s.temporal);
         self.prepare(&mut out, s);
@@ -303,7 +321,7 @@ impl Pipeline {
             self.direct.apply(&mut out);
         }
         if s.student_paper {
-            crate::paper::improve(&mut out);
+            crate::paper::notebook(&mut out, page_detected || s.paper_style == 3);
             crate::paper::grid(&mut out, s.grid_strength);
         } else if s.natural_paper {
             crate::paper::natural(&mut out);

@@ -19,7 +19,7 @@ try {
     Copy-Item -LiteralPath $exe -Destination (Join-Path $portable.FullName 'MandaLens.exe')
     Copy-Item -LiteralPath 'assets/mandalens-logo-sombre.png' -Destination (Join-Path $portable.FullName 'Logo-MandaLens.png')
     Copy-Item -LiteralPath 'README.md','CHANGELOG.md','LICENSE','docs' -Destination $portable.FullName -Recurse
-    Copy-Item -LiteralPath 'assets/models/FSRCNN-LICENSE.txt','assets/models/ESPCN-LICENSE.txt' -Destination $licenses.FullName
+    Copy-Item -LiteralPath 'assets/models/FSRCNN-LICENSE.txt','assets/models/ESPCN-LICENSE.txt','assets/models/TF-ESPCN-LICENSE.txt' -Destination $licenses.FullName
     Copy-Item -LiteralPath 'assets/android' -Destination $portable.FullName -Recurse
     $index = @("MandaLens $($package.version)",'Dépendances Cargo et expressions SPDX déclarées','')
     $active = @{}
@@ -47,7 +47,7 @@ try {
     $zip = [IO.Compression.ZipFile]::Open((Resolve-Path -LiteralPath $archive).Path, [IO.Compression.ZipArchiveMode]::Update)
     try {
         $neural = (Resolve-Path -LiteralPath 'assets/neural').Path
-        $modelNames = @('nafnet-sidd.onnx','nafnet-gopro.onnx','fastdvdnet.onnx','fsenet.onnx','text-gestalt.onnx')
+        $modelNames = @('nafnet-sidd.onnx','nafnet-gopro.onnx','fastdvdnet.onnx','fsenet.onnx','text-gestalt.onnx','uvdoc.onnx','doc-unet-bc16.onnx','span-x2.onnx','hurr-deblur.onnx')
         $files = @(Get-ChildItem -LiteralPath $neural -File | Where-Object { $_.Name -in $modelNames -or $_.Extension -eq '.txt' })
         $files += @(Get-ChildItem -LiteralPath (Join-Path $neural 'runtime') -File)
         foreach ($file in $files) {

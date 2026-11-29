@@ -12,6 +12,7 @@ use crate::{
 use eframe::egui::{self, Color32, Context, Key, Pos2, Rect, TextureHandle};
 use image::RgbaImage;
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         mpsc::{self, Receiver},
@@ -61,8 +62,8 @@ const QUALITY_MODES: [(&str, &str, &str, Icon); 3] = [
     ),
     (
         "hd-paper",
-        "Copie d’élève",
-        "Un papier clair et des carreaux visibles.",
+        "Cahier HD",
+        "Éclaircit le papier et préserve les traits fins.",
         Icon::Document,
     ),
     (
@@ -86,6 +87,7 @@ fn change_quality_profile(config: &mut Config, clicked: &str) {
         rotation_degrees: old.rotation_degrees,
         zoom: old.zoom,
         perspective: old.perspective,
+        auto_document: old.auto_document,
         corners: old.corners,
         anti_flicker: old.anti_flicker,
         direct_net: next == DIRECT_PROFILE,
@@ -148,6 +150,7 @@ struct Processed {
     restored: bool,
     upscaled: bool,
     student_paper: bool,
+    page_cropped: bool,
     original: Arc<RgbaImage>,
     output: RgbaImage,
     time: Duration,
@@ -155,8 +158,14 @@ struct Processed {
     generation: u64,
 }
 
+struct CaptureEntry {
+    image: Arc<RgbaImage>,
+    thumbnail: TextureHandle,
+}
+
 pub struct App {
     cfg: Config,
+    ctx: Context,
     adapter: String,
     dir: Option<PathBuf>,
     saved: Vec<u8>,
@@ -178,6 +187,7 @@ pub struct App {
     using_phone: bool,
     phone_status: Option<String>,
     android_help: bool,
+    focus_sweep: Option<android::FocusSweep>,
     wanted: bool,
     stream: u64,
     generation: u64,
@@ -215,6 +225,12 @@ pub struct App {
     displays: Vec<projection::Display>,
     profile_name: String,
     clipboard: Option<arboard::Clipboard>,
+    history: VecDeque<CaptureEntry>,
+    history_index: usize,
+    history_bytes: usize,
+    pdf_status: Option<Receiver<Result<PathBuf, String>>>,
+    loupe: bool,
+    reveal: Option<f32>,
 }
 
 impl App {
@@ -264,6 +280,8 @@ impl App {
         thread::spawn(move || {
             let mut pipeline = Pipeline::default();
             let mut restoration = crate::restoration::Restorer::default();
+            let mut high_resolution = crate::restoration::Restorer::default();
+            let mut page = crate::perspective::Detector::default();
             let mut fusion = crate::fusion_hd::FusionHd::default();
             let mut last_stamp = None;
             let mut generation = None;
@@ -276,6 +294,7 @@ impl App {
                     fusion = Default::default();
                     last_stamp = None;
                     pipeline = Pipeline::default();
+                    page = Default::default();
                     restoration.reset_stream();
                     generation = Some(source);
                     limited = false;
@@ -329,29 +348,51 @@ impl App {
                     }
                     (Arc::clone(&work.source), work.held_views.max(1))
                 };
-                if settings.student_paper
-                    && work.still
-                    && !work.finish_ultra
-                    && settings.fusion_frames > 0
-                    && !settings.perspective
-                {
-                    if let Some(corners) = crate::perspective::detect(&work.raw) {
+                if settings.student_paper && settings.auto_document && !settings.perspective {
+                    let corners = if work.still {
+                        crate::perspective::detect(&work.raw)
+                    } else {
+                        page.update(&work.raw, work.received)
+                    };
+                    if let Some(corners) = corners {
                         settings.corners = corners;
                         settings.perspective = true;
                     }
+                } else {
+                    page = Default::default();
                 }
+                let mut page_cropped =
+                    settings.perspective && settings.corners != crate::perspective::FRAME;
                 if settings.natural_paper {
                     settings.natural_paper = (work.still || observations >= 3)
                         && analysis.detail > 1.0
                         && analysis.high > 140
                         && analysis.low < 150;
                 }
+                use crate::restoration::Model as Restore;
                 let restore = restoration_model(&settings);
-                let (mut restored, restoration_status) =
-                    restoration.apply(restore, work.engine, &base, work.received, work.still);
-                if settings.student_paper {
-                    if let Some((image, reference, _)) = &mut restored {
-                        crate::paper::keep_ink(reference, image);
+                let page_source = if restore == Restore::UvDoc && page_cropped {
+                    crate::perspective::rectify(&base, settings.corners).map(Arc::new)
+                } else {
+                    None
+                };
+                let (mut restored, restoration_status) = restoration.apply(
+                    restore,
+                    work.engine,
+                    page_source.as_ref().unwrap_or(&base),
+                    work.received,
+                    work.still,
+                );
+                if let Some((image, reference, _)) = &mut restored {
+                    match restore {
+                        Restore::UvDoc => {
+                            settings.perspective = false;
+                            page_cropped = true;
+                        }
+                        Restore::DocumentDenoise => crate::paper::protect_strokes(reference, image),
+                        Restore::HurrDeblur => {}
+                        _ if settings.student_paper => crate::paper::keep_ink(reference, image),
+                        _ => {}
                     }
                 }
                 let (processed_source, original, stamp) = match &restored {
@@ -362,7 +403,12 @@ impl App {
                     pipeline.process_with(processed_source, &settings, gpu.as_mut(), work.engine);
                 if settings.intensity < 100 {
                     use rayon::prelude::*;
-                    let raw = pipeline::geometry((*work.raw).clone(), &settings);
+                    let reference = if restore == Restore::UvDoc {
+                        processed_source
+                    } else {
+                        &work.raw
+                    };
+                    let raw = pipeline::geometry(reference.clone(), &settings);
                     if raw.dimensions() == output.dimensions() {
                         let pct = u16::from(settings.intensity);
                         output
@@ -404,7 +450,11 @@ impl App {
                             .into(),
                     )
                 } else if !work.still
-                    && (!settings.neural_live || selected == crate::sr::Model::RealEsrgan)
+                    && (!settings.neural_live
+                        || matches!(
+                            selected,
+                            crate::sr::Model::RealEsrgan | crate::sr::Model::Span
+                        ))
                 {
                     blocked_live = None;
                     Some(format!(
@@ -419,6 +469,25 @@ impl App {
                         selected.name(),
                         selected.pixel_limit(work.still)
                     ))
+                } else if selected == crate::sr::Model::Span {
+                    if pixels * 4 > crate::ultra::MAX_OUTPUT_PIXELS {
+                        Some("SPAN ×2 · image trop grande".into())
+                    } else {
+                        let source = Arc::new(output);
+                        let (result, status) = high_resolution.apply(
+                            Restore::Span,
+                            work.engine,
+                            &source,
+                            work.received,
+                            work.still,
+                        );
+                        upscaled = result.is_some();
+                        output = result.map_or_else(
+                            || Arc::try_unwrap(source).unwrap_or_else(|image| (*image).clone()),
+                            |(enhanced, _, _)| enhanced,
+                        );
+                        status
+                    }
                 } else if !work.still && blocked_live == Some(request) {
                     output = crate::sr::bicubic(&output, selected);
                     Some("Direct · bicubique, budget neuronal dépassé".into())
@@ -457,7 +526,10 @@ impl App {
                     );
                     output = enhanced;
                     upscaled = doubled;
-                    Some(method.to_owned())
+                    Some(model.map_or_else(
+                        || method.to_owned(),
+                        |failure| format!("{failure} · {method}"),
+                    ))
                 } else {
                     model
                 };
@@ -486,8 +558,9 @@ impl App {
                         restored: restored.is_some(),
                         upscaled,
                         student_paper: settings.student_paper,
+                        page_cropped,
                         generation: work.generation,
-                        original: if settings.fusion_frames > 0 {
+                        original: if settings.fusion_frames > 0 || restore == Restore::UvDoc {
                             Arc::clone(&work.raw)
                         } else {
                             Arc::clone(original)
@@ -506,6 +579,7 @@ impl App {
         theme(ctx, cfg.light);
         let mut app = Self {
             cfg,
+            ctx: ctx.clone(),
             adapter,
             dir,
             saved,
@@ -527,6 +601,7 @@ impl App {
             using_phone: false,
             phone_status: None,
             android_help: false,
+            focus_sweep: None,
             wanted: false,
             stream: 0,
             generation: 0,
@@ -564,6 +639,12 @@ impl App {
             displays: projection::displays(),
             profile_name: String::new(),
             clipboard: None,
+            history: VecDeque::new(),
+            history_index: 0,
+            history_bytes: 0,
+            pdf_status: None,
+            loupe: false,
+            reveal: None,
         };
         app.discover(ctx, None);
         if let Some(path) = opts.image {
@@ -738,6 +819,16 @@ impl App {
             };
             Some((frame, status, state.captured, state.dropped))
         });
+        if self.focus_sweep.is_some() && (!self.wanted || !self.using_phone || self.frozen) {
+            self.focus_sweep = None;
+            if let Some(focus) = self
+                .capture
+                .as_ref()
+                .and_then(|capture| capture.focus.as_ref())
+            {
+                focus.request(self.cfg.android_camera);
+            }
+        }
         if let Some((frame, status, captured, dropped)) = incoming {
             self.captured = captured;
             self.dropped = dropped;
@@ -760,6 +851,35 @@ impl App {
                             self.samples.remove(0);
                         }
                         self.samples.push(Arc::clone(&image));
+                    }
+                }
+                if let Some(sweep) = &mut self.focus_sweep {
+                    if let Some(focus) = self
+                        .capture
+                        .as_ref()
+                        .and_then(|capture| capture.focus.as_ref())
+                    {
+                        match sweep.measure(&image, frame.received) {
+                            android::FocusStep::Wait => {}
+                            android::FocusStep::Try(focus_value) => {
+                                focus.request(android::Options {
+                                    autofocus: false,
+                                    focus: focus_value,
+                                    ..self.cfg.android_camera
+                                })
+                            }
+                            android::FocusStep::Done(best) => {
+                                if let Some(focus_value) = best {
+                                    self.cfg.android_camera.autofocus = false;
+                                    self.cfg.android_camera.focus = focus_value;
+                                    self.notice = "Mise au point sur l’écriture effectuée".into();
+                                } else {
+                                    self.notice = "Mise au point inchangée · placez la feuille au centre et gardez-la immobile".into();
+                                }
+                                focus.request(self.cfg.android_camera);
+                                self.focus_sweep = None;
+                            }
+                        }
                     }
                 }
                 self.last = Some((image, frame.received));
@@ -1020,6 +1140,17 @@ impl App {
         }
         if pressed(Key::F9) {
             self.toggle_pane(Pane::Advanced);
+        }
+        if pressed(Key::F10) && self.output.is_some() {
+            self.reveal = self.reveal.is_none().then_some(0.0);
+        }
+        if let Some(reveal) = &mut self.reveal {
+            if pressed(Key::ArrowDown) {
+                *reveal = (*reveal + 0.05).min(1.0);
+            }
+            if pressed(Key::ArrowUp) {
+                *reveal = (*reveal - 0.05).max(0.0);
+            }
         }
         if pressed(Key::F8) {
             self.save_capture(false);
@@ -1320,6 +1451,13 @@ impl App {
                 self.cfg.comparison != Comparison::Amelioree,
             ),
             (Icon::Pen, "Annoter", ready, self.annotations.enabled),
+            (Icon::Resolution, "Loupe pédagogique", ready, self.loupe),
+            (
+                Icon::Live,
+                "Dévoiler une correction · F10",
+                ready,
+                self.reveal.is_some(),
+            ),
         ] {
             if matches!(icon, Icon::Crop) {
                 ui.separator();
@@ -1337,6 +1475,10 @@ impl App {
                         self.clear_selection();
                     }
                     Icon::Compare => self.toggle_comparison(),
+                    Icon::Resolution => self.loupe = !self.loupe,
+                    Icon::Live => {
+                        self.reveal = self.reveal.is_none().then_some(0.0);
+                    }
                     Icon::Pen => {
                         self.selecting = false;
                         self.annotations.enabled = !self.annotations.enabled;
@@ -1646,6 +1788,18 @@ impl App {
             0..=100,
             "Intensité de l’amélioration",
         );
+        if self.cfg.filters.student_paper {
+            ui.checkbox(
+                &mut self.cfg.filters.auto_document,
+                "Recadrer la feuille automatiquement",
+            )
+            .on_hover_text("Posez la feuille entière sur un fond mat et plus sombre.");
+            if self.cfg.filters.auto_document
+                && self.output.as_ref().is_some_and(|out| out.page_cropped)
+            {
+                ui.small("Feuille recadrée et redressée");
+            }
+        }
         if self.cfg.profile == "hd-paper" {
             ui.collapsing("Type de copie", |ui| {
                 let f = &mut self.cfg.filters;
@@ -1742,6 +1896,90 @@ impl App {
             };
             percent_slider(ui, &mut f.sharpen, 0.0..=0.6, label);
         });
+        ui.collapsing("Netteté et résolution IA", |ui| {
+            use crate::{restoration::Model as Restore, sr::Model as Sr};
+            control_label(ui, Icon::Resolution, "Agrandir l’image");
+            let f = &mut self.cfg.filters;
+            let previous = f.neural_model;
+            choices(
+                ui,
+                "quality-super-resolution",
+                &mut f.neural_model,
+                [
+                    (Sr::Aucun, "Taille d’origine"),
+                    (Sr::Fsrcnn, "FSRCNN ×2 · rapide"),
+                    (Sr::EspcnX2, "ESPCN ×2 · détails fins"),
+                    (Sr::Span, "SPAN ×2 · image figée"),
+                ],
+            );
+            if f.neural_model != previous {
+                f.neural = false;
+                f.neural_live = matches!(f.neural_model, Sr::Fsrcnn | Sr::EspcnX2);
+                f.output_height = 0;
+                f.upscale = 1.0;
+                f.threshold = Threshold::Aucun;
+            }
+            if matches!(f.neural_model, Sr::Fsrcnn | Sr::EspcnX2) {
+                ui.checkbox(&mut f.neural_live, "Essayer en direct");
+            }
+            let model = f.restoration;
+            for (option, icon, label, tooltip) in [
+                (
+                    Restore::HurrDeblur,
+                    Icon::Fusion,
+                    "Déflouter les traits",
+                    "HurrDeBlur · image figée",
+                ),
+                (
+                    Restore::DocumentDenoise,
+                    Icon::Document,
+                    "Nettoyer le papier",
+                    "Document Denoising BC16 · image figée",
+                ),
+                (
+                    Restore::UvDoc,
+                    Icon::Crop,
+                    "Aplatir une page courbée",
+                    "UVDoc · image figée",
+                ),
+            ] {
+                if tool_row(ui, icon, label, option.installed(), model == option)
+                    .on_hover_text(tooltip)
+                    .clicked()
+                {
+                    self.cfg.filters.restoration = if model == option {
+                        Restore::Aucun
+                    } else {
+                        option
+                    };
+                    self.apply_simple_image();
+                }
+            }
+            if self.cfg.filters.neural_model == Sr::Span && !Restore::Span.installed() {
+                ui.small("Modèle SPAN absent du dossier neural.");
+            }
+            if self.cfg.filters.neural_model == Sr::Span
+                && self.wanted
+                && !self.frozen
+                && tool_row(
+                    ui,
+                    Icon::Pause,
+                    "Figer et agrandir",
+                    self.last.is_some(),
+                    false,
+                )
+                .clicked()
+            {
+                self.freeze();
+            }
+            if let Some(status) = self
+                .output
+                .as_ref()
+                .and_then(|frame| frame.model.as_deref())
+            {
+                ui.small(status);
+            }
+        });
         let compare = icons::named_button(ui, Icon::Compare, "Comparer avec l’original")
             .selected(self.cfg.comparison != Comparison::Amelioree);
         if ui.add(compare).clicked() {
@@ -1785,7 +2023,10 @@ impl App {
                         (Restore::Aucun, "Sans restauration"),
                         (Restore::NafNet, "Enlever le bruit"),
                         (Restore::NafDeblur, "Enlever le flou"),
+                        (Restore::HurrDeblur, "Déflouter les traits"),
                         (Restore::FseNet, "Éclaircir le papier"),
+                        (Restore::DocumentDenoise, "Nettoyer le papier"),
+                        (Restore::UvDoc, "Aplatir une page courbée"),
                         (Restore::FastDvdNet, "Nettoyer la vidéo"),
                         (Restore::TextGestalt, "Rendre un mot plus lisible"),
                         (Restore::Tsrn, "Rendre un mot plus lisible · TSRN"),
@@ -1814,7 +2055,9 @@ impl App {
                     &mut large,
                     [
                         (SuperResolution::Aucun, "Taille d’origine"),
-                        (SuperResolution::Fsrcnn, "Deux fois plus grande · IA"),
+                        (SuperResolution::Fsrcnn, "FSRCNN ×2 · rapide"),
+                        (SuperResolution::EspcnX2, "ESPCN ×2 · détails fins"),
+                        (SuperResolution::Span, "SPAN ×2 · image figée"),
                         (SuperResolution::Espcn, "Trois fois plus grande · IA"),
                         (SuperResolution::RealEsrgan, "Quatre fois plus grande · IA"),
                     ],
@@ -2037,8 +2280,11 @@ impl App {
                     (Restore::Aucun, Restore::Aucun.name()),
                     (Restore::NafNet, Restore::NafNet.name()),
                     (Restore::NafDeblur, Restore::NafDeblur.name()),
+                    (Restore::HurrDeblur, Restore::HurrDeblur.name()),
                     (Restore::FastDvdNet, Restore::FastDvdNet.name()),
                     (Restore::FseNet, Restore::FseNet.name()),
+                    (Restore::DocumentDenoise, Restore::DocumentDenoise.name()),
+                    (Restore::UvDoc, Restore::UvDoc.name()),
                     (Restore::Tsrn, Restore::Tsrn.name()),
                     (Restore::TextGestalt, Restore::TextGestalt.name()),
                 ],
@@ -2077,6 +2323,8 @@ impl App {
                     (crate::sr::Model::Aucun, crate::sr::Model::Aucun.name()),
                     (crate::sr::Model::Fsrcnn, crate::sr::Model::Fsrcnn.name()),
                     (crate::sr::Model::Espcn, crate::sr::Model::Espcn.name()),
+                    (crate::sr::Model::EspcnX2, crate::sr::Model::EspcnX2.name()),
+                    (crate::sr::Model::Span, crate::sr::Model::Span.name()),
                     (
                         crate::sr::Model::RealEsrgan,
                         crate::sr::Model::RealEsrgan.name(),
@@ -2092,7 +2340,10 @@ impl App {
                     settings.upscale = 1.0;
                 }
             }
-            if matches!(model, crate::sr::Model::Fsrcnn | crate::sr::Model::Espcn) {
+            if matches!(
+                model,
+                crate::sr::Model::Fsrcnn | crate::sr::Model::Espcn | crate::sr::Model::EspcnX2
+            ) {
                 ui.checkbox(&mut settings.neural_live, "Essayer en direct");
                 ui.label(format!(
                     "CPU · {} pixels max. en direct · plafond GPU supérieur",
@@ -2538,6 +2789,20 @@ impl App {
             control_label(ui, Icon::Resolution, "Mise au point");
             match capability {
                 android::FocusAvailability::Available => {
+                    if self.focus_sweep.is_some() {
+                        ui.label("Mise au point sur l’écriture…");
+                        if ui.button("Annuler").clicked() {
+                            self.focus_sweep = None;
+                        }
+                        return;
+                    }
+                    if tool_row(ui, Icon::Document, "Faire la mise au point sur l’écriture",
+                        active && !self.frozen && self.last.is_some() && self.burst.is_none(), false)
+                        .on_hover_text("Placez le texte au centre et gardez la feuille immobile quelques secondes.")
+                        .clicked() {
+                        self.focus_sweep = Some(android::FocusSweep::default());
+                        return;
+                    }
                     ui.checkbox(
                         &mut self.cfg.android_camera.autofocus,
                         "Mise au point automatique",
@@ -2564,7 +2829,9 @@ impl App {
             }
         });
         if let Some(focus) = &focus {
-            focus.request(self.cfg.android_camera);
+            if self.focus_sweep.is_none() {
+                focus.request(self.cfg.android_camera);
+            }
         }
 
         ui.add_space(8.0);
@@ -2982,6 +3249,10 @@ impl App {
                     .on_hover_text(path);
             }
         });
+        if !self.history.is_empty() {
+            ui.add_space(7.0);
+            self.capture_history(ui);
+        }
     }
 
     fn save_capture(&mut self, clipboard: bool) {
@@ -3033,22 +3304,7 @@ impl App {
             }
         };
         let result = if clipboard {
-            let result = (|| {
-                if self.clipboard.is_none() {
-                    self.clipboard = Some(arboard::Clipboard::new()?);
-                }
-                if let Some(clipboard) = &mut self.clipboard {
-                    clipboard.set_image(arboard::ImageData {
-                        width: image.width() as usize,
-                        height: image.height() as usize,
-                        bytes: std::borrow::Cow::Borrowed(image.as_raw()),
-                    })?;
-                }
-                Ok::<_, arboard::Error>(())
-            })();
-            result
-                .map(|()| "Image copiée".into())
-                .map_err(|e| e.to_string())
+            copy_to_clipboard(&mut self.clipboard, image).map(|()| "Image copiée".into())
         } else {
             let dir = self
                 .cfg
@@ -3078,7 +3334,96 @@ impl App {
                 Err("Choisissez un dossier de captures".into())
             }
         };
+        if result.is_ok() {
+            let limit = 128 * 1024 * 1024;
+            let bytes = image.as_raw().len();
+            if bytes <= limit {
+                let thumbnail = image::imageops::thumbnail(image, 260, 158);
+                let thumbnail = texture(&self.ctx, None, "capture-history", &thumbnail);
+                let entry = CaptureEntry {
+                    image: Arc::new(image.clone()),
+                    thumbnail,
+                };
+                while self.history_bytes + bytes > limit || self.history.len() >= 24 {
+                    if let Some(oldest) = self.history.pop_front() {
+                        self.history_bytes -= oldest.image.as_raw().len();
+                    }
+                }
+                self.history.push_back(entry);
+                self.history_bytes += bytes;
+                self.history_index = self.history.len() - 1;
+            }
+        }
         self.notice = result.unwrap_or_else(|error| error);
+    }
+
+    fn capture_history(&mut self, ui: &mut egui::Ui) {
+        control_card(ui, |ui| {
+            control_label(ui, Icon::Folder, "Historique de cette session");
+            let count = self.history.len();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(self.history_index > 0, egui::Button::new("‹"))
+                    .on_hover_text("Capture précédente")
+                    .clicked()
+                {
+                    self.history_index -= 1;
+                }
+                ui.label(format!("{} / {count}", self.history_index + 1));
+                if ui
+                    .add_enabled(self.history_index + 1 < count, egui::Button::new("›"))
+                    .on_hover_text("Capture suivante")
+                    .clicked()
+                {
+                    self.history_index += 1;
+                }
+            });
+            let entry = &self.history[self.history_index];
+            ui.vertical_centered(|ui| {
+                ui.add(
+                    egui::Image::from_texture((entry.thumbnail.id(), entry.thumbnail.size_vec2()))
+                        .max_width(ui.available_width())
+                        .corner_radius(8),
+                );
+            });
+            if tool_row(ui, Icon::Compare, "Copier cette capture", true, false).clicked() {
+                self.notice = copy_to_clipboard(&mut self.clipboard, &entry.image)
+                    .map(|()| "Capture copiée".into())
+                    .unwrap_or_else(|error| error);
+            }
+            if tool_row(
+                ui,
+                Icon::Document,
+                "Exporter les captures en PDF",
+                self.pdf_status.is_none(),
+                false,
+            )
+            .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("Captures MandaLens.pdf")
+                    .add_filter("Document PDF", &["pdf"])
+                    .save_file()
+                {
+                    let pages = self
+                        .history
+                        .iter()
+                        .map(|item| Arc::clone(&item.image))
+                        .collect::<Vec<_>>();
+                    let (send, receive) = mpsc::channel();
+                    self.pdf_status = Some(receive);
+                    let ctx = self.ctx.clone();
+                    thread::spawn(move || {
+                        let result = crate::capture_pdf::write(&path, &pages)
+                            .map(|()| path)
+                            .map_err(|error| format!("Export PDF impossible · {error}"));
+                        let _ = send.send(result);
+                        ctx.request_repaint();
+                    });
+                    self.notice = format!("Préparation du PDF · {count} capture(s)");
+                }
+            }
+        });
     }
 
     fn canvas(&mut self, ctx: &Context) {
@@ -3086,7 +3431,7 @@ impl App {
             .frame(egui::Frame::new())
             .show(ctx, |ui| {
                 let area = ui.available_rect_before_wrap();
-                let (Some(before), Some(after)) = (&self.before, &self.after) else {
+                let (Some(before), Some(after)) = (self.before.clone(), self.after.clone()) else {
                     let window = ctx.screen_rect();
                     let symmetric_edge = window.right() - (area.left() - window.left());
                     let guides =
@@ -3110,7 +3455,12 @@ impl App {
                     });
                     return;
                 };
-                let comparison = self.cfg.comparison;
+                let mut comparison = self.cfg.comparison;
+                if comparison == Comparison::Separateur
+                    && self.output.as_ref().is_some_and(|out| out.page_cropped)
+                {
+                    comparison = Comparison::Juxtaposee;
+                }
                 let copy_full = !self.selecting
                     && ui.rect_contains_pointer(area)
                     && ui.input(|input| {
@@ -3141,15 +3491,15 @@ impl App {
                     );
                     let right =
                         Rect::from_min_max(Pos2::new(area.center().x + 4.0, area.top()), area.max);
-                    paint(ui, before, projection::fit(left, before.size_vec2()));
+                    paint(ui, &before, projection::fit(left, before.size_vec2()));
                     let rect = projection::fit(right, after.size_vec2());
-                    paint(ui, after, rect);
+                    paint(ui, &after, rect);
                     rect
                 } else {
                     let tex = if comparison == Comparison::Originale {
-                        before
+                        &before
                     } else {
-                        after
+                        &after
                     };
                     let rect = projection::fit(area, tex.size_vec2());
                     paint(ui, tex, rect);
@@ -3212,6 +3562,38 @@ impl App {
                 if comparison != Comparison::Originale {
                     self.annotations.paint(ui.painter(), target);
                 }
+                if let Some(reveal) = &mut self.reveal {
+                    projection::reveal(ui, target, reveal);
+                } else if self.loupe && !self.selecting && !self.annotations.enabled {
+                    if let Some(pointer) = ui
+                        .input(|i| i.pointer.hover_pos())
+                        .filter(|p| target.contains(*p))
+                    {
+                        let lens = Rect::from_center_size(pointer, egui::vec2(180.0, 180.0));
+                        let centre = ((pointer - target.min) / target.size()).to_pos2();
+                        let half = lens.size() / target.size() / 5.0;
+                        let centre = Pos2::new(
+                            centre.x.clamp(half.x.min(0.5), (1.0 - half.x).max(0.5)),
+                            centre.y.clamp(half.y.min(0.5), (1.0 - half.y).max(0.5)),
+                        );
+                        let uv = Rect::from_min_max(centre - half, centre + half).intersect(UV);
+                        let tex = if comparison == Comparison::Originale {
+                            &before
+                        } else {
+                            &after
+                        };
+                        ui.painter().add(
+                            egui::epaint::RectShape::filled(lens, 28, Color32::WHITE)
+                                .with_texture(tex.id(), uv),
+                        );
+                        ui.painter().rect_stroke(
+                            lens,
+                            28,
+                            egui::Stroke::new(2.0_f32, icons::ACCENT),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                }
             });
     }
 
@@ -3248,6 +3630,7 @@ impl App {
                     &self.annotations,
                     self.curtain,
                     self.projection_zoom,
+                    self.reveal.as_mut(),
                 );
             },
         );
@@ -3301,6 +3684,21 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        if let Some(status) = &self.pdf_status {
+            match status.try_recv() {
+                Ok(result) => {
+                    self.notice = result
+                        .map(|path| format!("PDF enregistré · {}", path.display()))
+                        .unwrap_or_else(|error| error);
+                    self.pdf_status = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.notice = "Export PDF interrompu".into();
+                    self.pdf_status = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let old = self.cfg.filters.clone();
         let old_engine = self.cfg.engine;
         if !self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -3347,6 +3745,7 @@ impl eframe::App for App {
                 &self.annotations,
                 Curtain::Image,
                 1.0,
+                self.reveal.as_mut(),
             );
             if !self.selecting
                 && ctx.input(|i| {
@@ -3890,6 +4289,25 @@ fn choices<T: Copy + PartialEq, const N: usize>(
                 ui.selectable_value(value, option, label);
             }
         });
+}
+
+fn copy_to_clipboard(
+    clipboard: &mut Option<arboard::Clipboard>,
+    image: &RgbaImage,
+) -> Result<(), String> {
+    let copy = || arboard::ImageData {
+        width: image.width() as usize,
+        height: image.height() as usize,
+        bytes: std::borrow::Cow::Borrowed(image.as_raw()),
+    };
+    if clipboard.is_none() {
+        *clipboard = Some(arboard::Clipboard::new().map_err(|error| error.to_string())?);
+    }
+    clipboard
+        .as_mut()
+        .expect("clipboard was initialized")
+        .set_image(copy())
+        .map_err(|error| error.to_string())
 }
 
 fn texture(

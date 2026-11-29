@@ -11,19 +11,24 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 &nbsp;·&nbsp; <a href="#compiler-depuis-les-sources">Code et compilation</a>
 </p>
 
-![MandaLens sous Windows. À gauche du séparateur, la feuille d’origine. À droite, le rendu Direct net.](docs/media/mandalens-interface.png)
+![MandaLens 0.17 sous Windows avec une feuille quadrillée redressée et le panneau A.I. ouvert.](docs/media/mandalens-cahier-hd.png)
+
+<sub>Capture de MandaLens sur un document de démonstration, après recadrage et correction du papier.</sub>
 
 ### De la caméra au tableau
 
 | En classe | Dans MandaLens |
 | --- | --- |
 | Montrer une copie | Webcam, visualiseur USB, téléphone Android 12+ via Scrcpy, ou image ouverte. |
-| Clarifier le document | Direct net pour une lecture immédiate, mode copie pour le papier quadrillé et Ultra HD pour figer et fusionner les vues stables. |
-| Expliquer et partager | Annotations, comparaison avec l’original, capture de zone, presse-papiers et enregistrement. |
+| Clarifier le document | Direct net, **Cahier HD** pour recadrer la feuille et préserver les carreaux, **Ultra HD** pour figer et fusionner les vues stables. |
+| Restaurer une page | Traitement local des ombres, mise à plat des pages courbées avec UVDoc, défloutage HurrDeBlur et agrandissement neuronal. |
+| Expliquer et partager | Loupe, annotations, cache progressif, capture de zone, carrousel des captures et PDF multipage. |
 | Occuper tout l’écran | **F11** affiche l’image et ses annotations en plein écran. **Échap** revient à l’interface. |
 
 <details>
-<summary>Voir le plein écran sur un document de démonstration</summary>
+<summary>Voir la comparaison et le plein écran</summary>
+
+![Rendu Direct net comparé à la feuille d’origine, capture MandaLens 0.16.5.](docs/media/mandalens-interface.png)
 
 ![MandaLens en plein écran, feuille de géométrie seule, avec proportions préservées.](docs/media/mandalens-plein-ecran.png)
 
@@ -33,7 +38,12 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 
 1. Décompressez le ZIP dans un dossier où vous pouvez écrire.
 2. Lancez **MandaLens.exe** et choisissez une source vidéo. Pour un téléphone Android, branchez-le en USB et suivez le guide intégré pour autoriser le débogage.
-3. Ouvrez **MandaLens A.I.** pour choisir votre rendu. Double-cliquez sur l’image pour la copier.
+3. Ouvrez **MandaLens A.I.** et choisissez **Cahier HD** pour une copie ou un cahier. Double-cliquez sur l’image pour la copier.
+4. Dans **Options photo**, retrouvez les captures de la session et exportez-les dans un PDF.
+
+**F10** active le cache progressif. Faites glisser la poignée vers le bas pour dévoiler la correction.
+
+[Voir les mesures et les limites des traitements sur 237 documents](docs/essais-documents-0.17.md).
 
 MandaLens traite les images localement et conserve les réglages près de l’exécutable dans un dossier accessible en écriture.
 

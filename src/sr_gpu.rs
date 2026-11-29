@@ -76,6 +76,7 @@ impl Network {
                 Activation::Linear => 0,
                 Activation::Relu => 1,
                 Activation::Prelu => 2,
+                Activation::Tanh => 3,
             };
             let mut parameters = vec![
                 w,
@@ -209,7 +210,7 @@ mod tests {
                 let value = ((x + y * 17) % 256) as u8;
                 image::Rgba([value, value, value, 255])
             });
-            for model in [Model::Fsrcnn, Model::Espcn] {
+            for model in [Model::Fsrcnn, Model::Espcn, Model::EspcnX2] {
                 let _ = sr::enhance(&input, model).unwrap();
                 let _ = network.enhance(&device, &queue, &input, model).unwrap();
                 let cpu = std::time::Instant::now();
@@ -244,7 +245,7 @@ mod tests {
             let v = ((x * 21 + y * 7) % 255) as u8;
             image::Rgba([v, v, v, 255])
         });
-        for model in [Model::Fsrcnn, Model::Espcn] {
+        for model in [Model::Fsrcnn, Model::Espcn, Model::EspcnX2] {
             let cpu = sr::enhance(&input, model).unwrap();
             let gpu = network.enhance(&device, &queue, &input, model).unwrap();
             assert_eq!(cpu.dimensions(), gpu.dimensions());

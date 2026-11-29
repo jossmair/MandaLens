@@ -16,6 +16,8 @@ const FSRCNN_SHAPES: [(usize, usize, usize); 8] = [
     (1, 56, 4),
 ];
 
+const ESPCN_X2_WEIGHTS: &[u8] = include_bytes!("../assets/models/espcn-x2.f32");
+const ESPCN_X2_SHAPES: [(usize, usize, usize); 3] = [(5, 1, 64), (3, 64, 32), (3, 32, 4)];
 const ESPCN_WEIGHTS: &[u8] = include_bytes!("../assets/models/espcn-x3.f32");
 const ESPCN_SHAPES: [(usize, usize, usize); 4] = [(5, 1, 64), (3, 64, 64), (3, 64, 32), (3, 32, 9)];
 
@@ -26,13 +28,15 @@ pub enum Model {
     Fsrcnn,
     Espcn,
     RealEsrgan,
+    EspcnX2,
+    Span,
 }
 
 impl Model {
     pub fn scale(self) -> u32 {
         match self {
             Self::Aucun => 1,
-            Self::Fsrcnn => 2,
+            Self::Fsrcnn | Self::EspcnX2 | Self::Span => 2,
             Self::Espcn => 3,
             Self::RealEsrgan => 4,
         }
@@ -43,6 +47,8 @@ impl Model {
             Self::Aucun => "Désactivé",
             Self::Fsrcnn => "FSRCNN ×2",
             Self::Espcn => "ESPCN ×3",
+            Self::EspcnX2 => "ESPCN ×2",
+            Self::Span => "SPAN ×2",
             Self::RealEsrgan => "Real-ESRGAN ×4",
         }
     }
@@ -50,21 +56,26 @@ impl Model {
     pub fn pixel_limit(self, still: bool) -> u64 {
         match (self, still) {
             (Self::Fsrcnn, true) => MAX_PIXELS,
-            (Self::Espcn, true) => 65_536,
+            (Self::Espcn | Self::EspcnX2, true) => 65_536,
+            (Self::Span, true) => 300_000,
             (Self::Fsrcnn, false) => 49_152,
-            (Self::Espcn, false) => 12_288,
+            (Self::Espcn | Self::EspcnX2, false) => 12_288,
             (Self::RealEsrgan, true) => 1_000_000,
-            (Self::Aucun, _) | (Self::RealEsrgan, false) => 0,
+            (Self::Aucun, _) | (Self::RealEsrgan | Self::Span, false) => 0,
         }
     }
 
     pub(crate) fn layers(self) -> Option<&'static [Layer]> {
         static FSRCNN: OnceLock<Option<Vec<Layer>>> = OnceLock::new();
+        static ESPCN_X2: OnceLock<Option<Vec<Layer>>> = OnceLock::new();
         static ESPCN: OnceLock<Option<Vec<Layer>>> = OnceLock::new();
         match self {
-            Self::Aucun | Self::RealEsrgan => None,
+            Self::Aucun | Self::RealEsrgan | Self::Span => None,
             Self::Fsrcnn => FSRCNN.get_or_init(|| decode(WEIGHTS, self)).as_deref(),
             Self::Espcn => ESPCN.get_or_init(|| decode(ESPCN_WEIGHTS, self)).as_deref(),
+            Self::EspcnX2 => ESPCN_X2
+                .get_or_init(|| decode(ESPCN_X2_WEIGHTS, self))
+                .as_deref(),
         }
     }
 }
@@ -74,6 +85,7 @@ pub(crate) enum Activation {
     Linear,
     Relu,
     Prelu,
+    Tanh,
 }
 pub(crate) struct Layer {
     pub(crate) kernel: usize,
@@ -89,7 +101,8 @@ fn decode(bytes: &[u8], model: Model) -> Option<Vec<Layer>> {
     let (header, shapes): (&[u8], &[(usize, usize, usize)]) = match model {
         Model::Fsrcnn => (b"MLSR\x01\0\0\0", &FSRCNN_SHAPES),
         Model::Espcn => (b"MLSR\x02\0\0\0", &ESPCN_SHAPES),
-        Model::Aucun | Model::RealEsrgan => return None,
+        Model::EspcnX2 => (b"MLSR\x03\0\0\0", &ESPCN_X2_SHAPES),
+        Model::Aucun | Model::RealEsrgan | Model::Span => return None,
     };
     if bytes.get(..8)? != header || !bytes[8..].len().is_multiple_of(4) {
         return None;
@@ -110,7 +123,11 @@ fn decode(bytes: &[u8], model: Model) -> Option<Vec<Layer>> {
         let final_layer = index + 1 == shapes.len();
         let fs = model == Model::Fsrcnn;
         let activation = if final_layer {
-            Activation::Linear
+            if model == Model::EspcnX2 {
+                Activation::Tanh
+            } else {
+                Activation::Linear
+            }
         } else if fs {
             Activation::Prelu
         } else {
@@ -169,6 +186,7 @@ fn convolution(input: &[f32], width: usize, height: usize, layer: &Layer) -> Vec
                 }
                 match layer.activation {
                     Activation::Linear => {}
+                    Activation::Tanh => pixel.iter_mut().for_each(|v| *v = v.tanh()),
                     Activation::Relu => pixel.iter_mut().for_each(|v| *v = v.max(0.0)),
                     Activation::Prelu => {
                         for (value, &slope) in pixel.iter_mut().zip(&layer.slope) {
@@ -259,6 +277,9 @@ mod tests {
         assert_ne!(output, reference);
         assert!(output.pixels().all(|p| p[3] == 255));
         assert!(decode(ESPCN_WEIGHTS, Model::Fsrcnn).is_none());
+        let output = enhance(&input, Model::EspcnX2).unwrap();
+        assert_eq!(output.dimensions(), (24, 16));
+        assert_ne!(output, bicubic(&input, Model::EspcnX2));
     }
 
     #[test]

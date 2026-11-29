@@ -93,6 +93,90 @@ impl FocusControl {
     }
 }
 
+#[derive(Default)]
+pub struct FocusSweep {
+    started: Option<std::time::Instant>,
+    baseline: f32,
+    scene: [f32; 16],
+    best: Option<(u8, f32)>,
+    index: usize,
+}
+
+pub enum FocusStep {
+    Wait,
+    Try(u8),
+    Done(Option<u8>),
+}
+
+impl FocusSweep {
+    pub fn measure(&mut self, frame: &image::RgbaImage, stamp: std::time::Instant) -> FocusStep {
+        const DISTANCES: [u8; 8] = [0, 12, 24, 38, 54, 70, 85, 100];
+        if self
+            .started
+            .is_some_and(|s| stamp.saturating_duration_since(s).as_millis() < 360)
+        {
+            return FocusStep::Wait;
+        }
+        let (w, h) = frame.dimensions();
+        if w < 64 || h < 64 {
+            return FocusStep::Done(None);
+        }
+        let crop = image::imageops::crop_imm(frame, w / 4, h / 4, w / 2, h / 2).to_image();
+        let small = image::imageops::resize(&crop, 160, 120, image::imageops::FilterType::Triangle);
+        let level = |x: u32, y: u32| f32::from(crate::pipeline::luma(&small[(x, y)].0));
+        let mut scene = [0.0; 16];
+        let mut detail = 0.0;
+        let mut count = 0;
+        for y in 2..118 {
+            for x in 2..158 {
+                let here = level(x, y);
+                let index = ((y / 30) * 4 + x / 40) as usize;
+                scene[index] += here / 1200.0;
+                let strength = (level(x + 1, y) - level(x - 1, y))
+                    .abs()
+                    .max((level(x, y + 1) - level(x, y - 1)).abs());
+                if strength > 4.0 {
+                    detail += (strength - 4.0).min(55.0).powi(2);
+                    count += 1;
+                }
+            }
+        }
+        if self.started.is_none() {
+            if count < 45 {
+                return FocusStep::Done(None);
+            }
+            self.baseline = detail;
+            self.scene = scene;
+        } else {
+            let change = self
+                .scene
+                .iter()
+                .zip(scene)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / 16.0;
+            if change > 16.0 {
+                return FocusStep::Done(None);
+            }
+            let focus = DISTANCES[self.index - 1];
+            if self.best.is_none_or(|(_, prior)| detail > prior) {
+                self.best = Some((focus, detail));
+            }
+        }
+        if let Some(&focus) = DISTANCES.get(self.index) {
+            self.index += 1;
+            self.started = Some(std::time::Instant::now());
+            FocusStep::Try(focus)
+        } else {
+            FocusStep::Done(
+                self.best
+                    .filter(|(_, score)| *score >= self.baseline * 1.06)
+                    .map(|(focus, _)| focus),
+            )
+        }
+    }
+}
+
 fn tools_folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let folder = exe.with_file_name("android");
