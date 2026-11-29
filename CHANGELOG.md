@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## 0.17.10
+
+- Pendant un glissement, l’icône se dessine dans son futur emplacement.
+- La fenêtre Paramètres s’ouvre directement dans sa taille normale, avec sa croix de fermeture.
+- La piste du zoom de projection est visible dans les deux thèmes. L’icône des paramètres adopte un contour plus compact.
+
 ## 0.17.9
 
 - Les icônes se décalent pendant le glissement. Le curseur prend la forme d’une main et l’éditeur défile à l’approche de ses bords.

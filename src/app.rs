@@ -3578,6 +3578,7 @@ impl App {
         egui::Window::new("Paramètres de MandaLens")
             .id(egui::Id::new("parametres-mandalens"))
             .open(&mut open)
+            .collapsible(false)
             .default_size(egui::vec2(750.0, 600.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -3827,10 +3828,7 @@ impl App {
                 ui.selectable_value(&mut self.curtain, value, text);
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Zoom");
-            ui.add(egui::Slider::new(&mut self.projection_zoom, 1.0..=3.0).suffix(" ×"));
-        });
+        projection_zoom_slider(ui, &mut self.projection_zoom);
         self.cfg.projection_zoom = Some(self.projection_zoom);
         let hold = icons::named_button(
             ui,
@@ -5821,6 +5819,33 @@ fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f3
     ui.add(egui::Slider::new(value, range).text(label));
 }
 
+fn projection_zoom_slider(ui: &mut egui::Ui, zoom: &mut f32) {
+    ui.horizontal(|ui| {
+        let label = ui.label("Zoom");
+        let width = (ui.available_width() - 58.0).clamp(68.0, 165.0);
+        ui.scope(|ui| {
+            let style = ui.style_mut();
+            style.spacing.slider_width = width;
+            style.spacing.slider_rail_height = 7.0;
+            let visuals = &mut style.visuals;
+            let accent = visuals.selection.stroke.color;
+            visuals.selection.bg_fill = accent;
+            visuals.widgets.inactive.bg_fill = if visuals.dark_mode {
+                Color32::from_rgb(84, 116, 146)
+            } else {
+                Color32::from_rgb(107, 132, 156)
+            };
+            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, visuals.text_color());
+            ui.add(
+                egui::Slider::new(zoom, 1.0..=3.0)
+                    .suffix(" ×")
+                    .trailing_fill(true),
+            )
+            .labelled_by(label.id);
+        });
+    });
+}
+
 fn choices<T: Copy + PartialEq, const N: usize>(
     ui: &mut egui::Ui,
     id: &str,
@@ -6215,6 +6240,12 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
     let preview = drag
         .as_ref()
         .and_then(|_| ctx.data(|data| data.get_temp::<ToolbarTarget>(preview_id)));
+    let held_button = drag.as_ref().and_then(|drag| {
+        catalogue
+            .iter()
+            .find(|button| button.id == drag.id)
+            .map(|button| (*button, drag.visible))
+    });
     let mut target = None;
     for (bar, icon) in [
         (Bar::Top, Icon::Screen),
@@ -6264,7 +6295,7 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                     });
                     ui.add_space(2.0);
                     let mut positions = Vec::with_capacity(slots.len());
-                    let gap_index = preview.filter(|(destination, _)| *destination == bar).map(
+                    let preview_index = preview.filter(|(destination, _)| *destination == bar).map(
                         |(_, before)| {
                             slots
                                 .iter()
@@ -6272,30 +6303,17 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                                 .unwrap_or(slots.len())
                         },
                     );
-                    let mut gap = None;
+                    let mut preview_rect = None;
                     let rail = ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(9.0, 6.0);
                         for position in 0..=slots.len() {
-                            if gap_index == Some(position) {
+                            if let Some((button, visible)) =
+                                held_button.filter(|_| preview_index == Some(position))
+                            {
                                 let (rect, _) =
                                     ui.allocate_exact_size(TOOLBAR_TILE_SIZE, egui::Sense::hover());
-                                ui.painter().rect(
-                                    rect,
-                                    9,
-                                    ui.visuals().selection.bg_fill,
-                                    egui::Stroke::new(1.5_f32, accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                                let center = rect.center();
-                                ui.painter().line_segment(
-                                    [center - egui::vec2(6.0, 0.0), center + egui::vec2(6.0, 0.0)],
-                                    egui::Stroke::new(1.5_f32, accent),
-                                );
-                                ui.painter().line_segment(
-                                    [center - egui::vec2(0.0, 6.0), center + egui::vec2(0.0, 6.0)],
-                                    egui::Stroke::new(1.5_f32, accent),
-                                );
-                                gap = Some(rect);
+                                paint_toolbar_tile(ui, button, rect, visible, true);
+                                preview_rect = Some(rect);
                             }
                             let Some(&(index, button)) = slots.get(position) else {
                                 break;
@@ -6345,14 +6363,14 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                                 });
                             });
                         }
-                        if positions.is_empty() && gap.is_none() {
+                        if positions.is_empty() && preview_rect.is_none() {
                             ui.add_sized(
                                 [ui.available_width(), 45.0],
                                 egui::Label::new("Déposer une icône ici"),
                             );
                         }
                     });
-                    (rail.response.rect, positions, gap)
+                    (rail.response.rect, positions, preview_rect)
                 });
             let payload = egui::DragAndDrop::payload::<ToolbarDrag>(&ctx);
             if let (Some(drag), Some(pointer)) = (payload, ctx.pointer_interact_pos()) {
@@ -6364,10 +6382,11 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                     ctx.set_cursor_icon(egui::CursorIcon::NotAllowed);
                     return;
                 }
-                let (rail, positions, gap) = card.inner;
+                let (rail, positions, preview_rect) = card.inner;
                 let (before, marker) = toolbar_insertion(pointer, rail, &positions);
-                let hover_gap = gap.is_some_and(|rect| rect.expand(4.5).contains(pointer));
-                target = if hover_gap {
+                let over_preview =
+                    preview_rect.is_some_and(|rect| rect.expand(4.5).contains(pointer));
+                target = if over_preview {
                     preview
                 } else {
                     Some((bar, before))
@@ -6379,7 +6398,7 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                     egui::Stroke::new(1.0_f32, accent),
                     egui::StrokeKind::Inside,
                 );
-                if !hover_gap {
+                if !over_preview {
                     painter.line_segment(marker, egui::Stroke::new(2.0_f32, accent));
                 }
                 if card.response.dnd_release_payload::<ToolbarDrag>().is_some() {
@@ -6402,7 +6421,10 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
         ) {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if let Some(button) = catalogue.iter().find(|button| button.id == drag.id) {
+        if let (None, Some(button)) = (
+            preview,
+            catalogue.iter().find(|button| button.id == drag.id),
+        ) {
             egui::Area::new(preview_id.with("icone-portee"))
                 .order(egui::Order::Tooltip)
                 .interactable(false)
@@ -6745,6 +6767,29 @@ mod layout_tests {
         assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Rect(rect) if rect.rect == tiles[7] && rect.fill == fill
         )));
+        let image_texture = |shape: &egui::epaint::ClippedShape| match &shape.shape {
+            egui::Shape::Rect(rect) => rect
+                .brush
+                .as_ref()
+                .map(|brush| (rect.rect, brush.fill_texture_id)),
+            egui::Shape::Mesh(mesh) => Some((mesh.calc_bounds(), mesh.texture_id)),
+            _ => None,
+        };
+        let phone_texture = idle
+            .shapes
+            .iter()
+            .filter_map(image_texture)
+            .find(|(rect, _)| tiles[1].contains_rect(*rect))
+            .unwrap()
+            .1;
+        let phone_preview = preview
+            .shapes
+            .iter()
+            .filter_map(image_texture)
+            .filter_map(|(rect, id)| (id == phone_texture).then_some(rect))
+            .collect::<Vec<_>>();
+        assert_eq!(phone_preview.len(), 1);
+        assert!(tiles[7].contains_rect(phone_preview[0]));
         frame(vec![press(target, false)]);
         frame(vec![]);
         let source = tiles[7].center();
@@ -6763,6 +6808,31 @@ mod layout_tests {
         assert_eq!(left[0].id, "phone");
         assert!(!left[0].visible);
         assert_eq!(left[1].id, "source");
+    }
+
+    #[test]
+    fn projection_zoom_rail_is_visible_at_minimum_in_both_themes() {
+        for (light, track) in [
+            (false, Color32::from_rgb(84, 116, 146)),
+            (true, Color32::from_rgb(107, 132, 156)),
+        ] {
+            let ctx = Context::default();
+            theme(&ctx, light);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 180.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| projection_zoom_slider(ui, &mut 1.0));
+                },
+            );
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.rect.width() >= 100.0
+                    && rect.rect.height() == 7.0 && rect.fill == track
+            )));
+        }
     }
 
     #[test]

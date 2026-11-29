@@ -134,7 +134,7 @@ fn texture(ui: &Ui, icon: Icon) -> Option<TextureHandle> {
             image::load_from_memory(bytes).ok()?.into_rgba8()
         }
         Icon::Gear => {
-            image::load_from_memory(include_bytes!("../assets/mandalens-roue-dentee.png"))
+            image::load_from_memory(include_bytes!("../assets/mandalens-roue-dentee-bleue.png"))
                 .ok()?
                 .into_rgba8()
         }

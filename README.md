@@ -64,7 +64,7 @@ MandaLens traite les images localement et conserve les réglages près de l’ex
 
 ![Fenêtre Paramètres et ses quatre barres personnalisables](docs/media/mandalens-parametres-0178.png)
 
-Le menu Système propose un thème clair avec son propre fond et un accès aux réglages de projection et de traitement. [Voir le thème clair](docs/media/mandalens-light-0179.png) · [Voir le menu Système](docs/media/mandalens-system-0179.png).
+Le menu Système propose un thème clair avec son propre fond et un accès aux réglages de projection et de traitement. [Voir le thème clair](docs/media/mandalens-light-0179.png) · [Voir le menu Système](docs/media/mandalens-system-0.17.10.png).
 
 ### Compiler depuis les sources
 
