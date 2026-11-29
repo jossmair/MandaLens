@@ -124,12 +124,12 @@ impl Restorer {
         source: &Arc<RgbaImage>,
         received: Instant,
         still: bool,
+        cancelled: impl Fn() -> bool,
     ) -> (Option<Restored>, Option<String>) {
         if model != Model::FastDvdNet {
             self.reset_stream();
         }
-        if model == Model::Aucun {
-            self.session = None;
+        if model == Model::Aucun || cancelled() {
             return (None, None);
         }
         let temporal = model == Model::FastDvdNet;
@@ -186,18 +186,21 @@ impl Restorer {
         } else {
             (Arc::clone(source), received)
         };
-        let result = self.run_full(model, engine, &reference).or_else(|error| {
-            if engine != Engine::Cpu
-                && self
-                    .session
-                    .as_ref()
-                    .is_some_and(|(_, _, _, provider)| *provider == "DirectML")
-            {
-                self.run_full(model, Engine::Cpu, &reference)
-            } else {
-                Err(error)
-            }
-        });
+        let result = self
+            .run_full(model, engine, &reference, &cancelled)
+            .or_else(|error| {
+                if !cancelled()
+                    && engine != Engine::Cpu
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|(_, _, _, provider)| *provider == "DirectML")
+                {
+                    self.run_full(model, Engine::Cpu, &reference, &cancelled)
+                } else {
+                    Err(error)
+                }
+            });
         if temporal {
             self.frames.pop_front();
         }
@@ -229,6 +232,7 @@ impl Restorer {
         model: Model,
         engine: Engine,
         source: &RgbaImage,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<(RgbaImage, &'static str, Duration), String> {
         if model == Model::UvDoc {
             let scale = (1600.0 / f64::from(source.width().max(source.height()))).min(1.0);
@@ -244,10 +248,16 @@ impl Restorer {
             let start = Instant::now();
             let mut provider = "CPU";
             let result = crate::tiles::process(source, 2, 192, 24, |tile| {
+                if cancelled() {
+                    return Err("Calcul interrompu".into());
+                }
                 let (output, backend, _) = self.run(model, engine, tile)?;
                 provider = backend;
                 Ok(output)
             })?;
+            if cancelled() {
+                return Err("Calcul interrompu".into());
+            }
             let mut bounded = crate::sr::bicubic(source, crate::sr::Model::Span);
             use rayon::prelude::*;
             bounded
@@ -285,6 +295,9 @@ impl Restorer {
         }
         let mut backend = "CPU";
         let result = crate::tiles::process(source, 1, 384, 32, |tile| {
+            if cancelled() {
+                return Err("Calcul interrompu".into());
+            }
             let (output, provider, _) = self.run(model, engine, tile)?;
             backend = provider;
             Ok(output)
@@ -465,7 +478,8 @@ mod tests {
             (Model::Span, 2),
         ] {
             assert!(model.installed(), "{}", model.name());
-            let (result, status) = worker.apply(model, Engine::Cpu, &image, Instant::now(), true);
+            let (result, status) =
+                worker.apply(model, Engine::Cpu, &image, Instant::now(), true, || false);
             println!("{status:?}");
             let (output, ..) = result.unwrap_or_else(|| panic!("{status:?}"));
             assert_eq!(output.dimensions(), (257 * scale, 193 * scale));
@@ -497,7 +511,7 @@ mod tests {
             if !model.installed() {
                 continue;
             }
-            let (result, status) = worker.apply(model, Engine::Cpu, &still, start, true);
+            let (result, status) = worker.apply(model, Engine::Cpu, &still, start, true, || false);
             println!("{status:?}");
             let (output, ..) = result.unwrap();
             let scale = if model.is_text() { 2 } else { 1 };
@@ -512,6 +526,7 @@ mod tests {
                 &still,
                 start + Duration::from_millis(30 * index),
                 false,
+                || false,
             );
             if index < 4 {
                 assert!(result.is_none());

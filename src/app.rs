@@ -13,9 +13,11 @@ use crate::{
 use eframe::egui::{self, Color32, Context, Key, Pos2, Rect, TextureHandle};
 use image::RgbaImage;
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     path::PathBuf,
     sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
         mpsc::{self, Receiver},
         Arc,
     },
@@ -332,7 +334,7 @@ const FROZEN_TOOLS: [[(FrozenTool, Icon, &str); 4]; 4] = [
         (
             FrozenTool::RegionUpscale,
             Icon::Resolution,
-            "Agrandir une zone · IA",
+            "Agrandir une zone",
         ),
         (
             FrozenTool::RegionRestore,
@@ -363,6 +365,8 @@ struct Work {
     adaptive_neural: bool,
     stream: u64,
     received: Instant,
+    displayed_original: Option<Arc<RgbaImage>>,
+    preview_limit: u32,
 }
 
 struct Processed {
@@ -377,7 +381,9 @@ struct Processed {
     student_paper: bool,
     page_cropped: bool,
     original: Arc<RgbaImage>,
-    output: RgbaImage,
+    output: Arc<RgbaImage>,
+    original_preview: Option<egui::ColorImage>,
+    output_preview: Option<egui::ColorImage>,
     time: Duration,
     latency: Duration,
     generation: u64,
@@ -418,8 +424,9 @@ pub struct App {
     wanted: bool,
     stream: u64,
     generation: u64,
+    latest_generation: Arc<AtomicU64>,
     send: mpsc::SyncSender<Work>,
-    receive: Receiver<Processed>,
+    receive: Receiver<Option<Processed>>,
     busy: bool,
     burst: Option<crate::ultra::Burst>,
     held: Option<(Arc<RgbaImage>, u32)>,
@@ -428,6 +435,7 @@ pub struct App {
     output: Option<Processed>,
     before: Option<TextureHandle>,
     after: Option<TextureHandle>,
+    display_uv: Rect,
     pending: bool,
     frozen: bool,
     frozen_edits: FrozenEdits,
@@ -499,6 +507,8 @@ impl App {
         let saved = serde_json::to_vec(&cfg).unwrap_or_default();
         let (send, jobs) = mpsc::sync_channel::<Work>(1);
         let (results, receive) = mpsc::sync_channel(1);
+        let latest_generation = Arc::new(AtomicU64::new(0));
+        let current_generation = latest_generation.clone();
         let repaint = ctx.clone();
         let gpu = cc.wgpu_render_state.clone().map(Gpu::new).transpose();
         let adapter = match &gpu {
@@ -519,7 +529,20 @@ impl App {
             let mut limited = false;
             let mut blocked_live = None;
             let mut live = crate::sr::LiveDetail::default();
-            while let Ok(work) = jobs.recv() {
+            'render: while let Ok(work) = jobs.recv() {
+                let cancelled = || current_generation.load(Relaxed) != work.generation;
+                macro_rules! skip_stale {
+                    () => {
+                        if cancelled() {
+                            if results.send(None).is_err() {
+                                break 'render;
+                            }
+                            repaint.request_repaint();
+                            continue 'render;
+                        }
+                    };
+                }
+                skip_stale!();
                 let source = (work.generation, work.stream);
                 if generation != Some(source) {
                     fusion = Default::default();
@@ -617,7 +640,9 @@ impl App {
                     page_source.as_ref().unwrap_or(&base),
                     work.received,
                     work.still,
+                    cancelled,
                 );
+                skip_stale!();
                 if let Some((image, reference, _)) = &mut restored {
                     match restore {
                         Restore::UvDoc => {
@@ -660,6 +685,7 @@ impl App {
                         settings.student_paper && settings.intensity >= 95;
                     pipeline.enhance_frozen(&mut output, paper_already_corrected);
                 }
+                skip_stale!();
                 let selected = neural_model(&settings);
                 let (width, height) = output.dimensions();
                 let request = (selected, width, height);
@@ -738,6 +764,7 @@ impl App {
                             &source,
                             work.received,
                             work.still,
+                            cancelled,
                         );
                         upscaled = result.is_some();
                         output = result.map_or_else(
@@ -771,6 +798,7 @@ impl App {
                         }
                     }
                 };
+                skip_stale!();
                 let model = if work.finish_ultra && !upscaled {
                     let available_gpu = gpu
                         .as_mut()
@@ -805,8 +833,21 @@ impl App {
                 if error.is_some() {
                     gpu = None;
                 }
+                skip_stale!();
+                let original = if settings.fusion_frames > 0 || restore == Restore::UvDoc {
+                    Arc::clone(&work.raw)
+                } else {
+                    Arc::clone(original)
+                };
+                let original_preview = work
+                    .displayed_original
+                    .as_ref()
+                    .is_none_or(|displayed| !Arc::ptr_eq(displayed, &original))
+                    .then(|| preview_image(&original, work.preview_limit));
+                let output_preview = Some(preview_image(&output, work.preview_limit));
+                skip_stale!();
                 if results
-                    .send(Processed {
+                    .send(Some(Processed {
                         observations,
                         base: Arc::clone(&base),
                         gpu: used,
@@ -818,15 +859,13 @@ impl App {
                         student_paper: settings.student_paper,
                         page_cropped,
                         generation: work.generation,
-                        original: if settings.fusion_frames > 0 || restore == Restore::UvDoc {
-                            Arc::clone(&work.raw)
-                        } else {
-                            Arc::clone(original)
-                        },
-                        output,
+                        original,
+                        output: Arc::new(output),
+                        original_preview,
+                        output_preview,
                         time: start.elapsed(),
                         latency: stamp.elapsed(),
-                    })
+                    }))
                     .is_err()
                 {
                     break;
@@ -865,6 +904,7 @@ impl App {
             wanted: false,
             stream: 0,
             generation: 0,
+            latest_generation,
             send,
             receive,
             busy: false,
@@ -875,6 +915,7 @@ impl App {
             output: None,
             before: None,
             after: None,
+            display_uv: UV,
             pending: false,
             frozen: false,
             frozen_edits: FrozenEdits::default(),
@@ -1035,21 +1076,19 @@ impl App {
         }
         if let Ok(result) = self.receive.try_recv() {
             self.busy = false;
-            if result.generation == self.generation {
-                if self.before.is_none()
-                    || self
-                        .output
-                        .as_ref()
-                        .is_none_or(|old| !Arc::ptr_eq(&old.original, &result.original))
-                {
-                    self.before = Some(texture(
-                        ctx,
-                        self.before.take(),
-                        "originale",
-                        &result.original,
-                    ));
+            if let Some(mut result) = result.filter(|result| result.generation == self.generation) {
+                let after = self.after.take();
+                if let Some(image) = result.original_preview.take() {
+                    let previous = self.before.take().filter(|before| {
+                        after.as_ref().is_none_or(|after| before.id() != after.id())
+                    });
+                    self.before = Some(upload_texture(ctx, previous, "originale", image));
                 }
-                self.after = Some(texture(ctx, self.after.take(), "améliorée", &result.output));
+                self.after = result
+                    .output_preview
+                    .take()
+                    .map(|image| upload_texture(ctx, after, "améliorée", image));
+                self.display_uv = UV;
                 if let Some(error) = &result.gpu_error {
                     self.adapter = format!("Calcul GPU interrompu · {error}");
                 }
@@ -1058,7 +1097,11 @@ impl App {
                     self.samples.push(Arc::clone(&result.original));
                 }
                 if self.frozen {
-                    if let Some(tool) = self.frozen_edits.tool {
+                    if let Some(tool) = self
+                        .frozen_edits
+                        .tool
+                        .filter(|tool| *tool != FrozenTool::RegionUpscale)
+                    {
                         self.notice = if tool == FrozenTool::Polish {
                             "Image figée améliorée".into()
                         } else {
@@ -1201,6 +1244,16 @@ impl App {
                 } else {
                     self.cfg.filters.clone()
                 };
+                let retouching = self.frozen
+                    && (frozen_tool.is_some()
+                        || self.frozen_edits.angle.is_some()
+                        || self.frozen_edits.corners.is_some());
+                if retouching {
+                    // A retouch selects its own model. It must not rerun the camera's AI preset.
+                    filters.restoration = crate::restoration::Model::Aucun;
+                    filters.neural_model = crate::sr::Model::Aucun;
+                    filters.neural = false;
+                }
                 if self.frozen {
                     self.frozen_edits.apply(&mut filters);
                 }
@@ -1210,7 +1263,7 @@ impl App {
                     filters.neural = false;
                     filters.neural_model = crate::sr::Model::Aucun;
                 }
-                let finish_ultra = finish_ultra && region.is_none();
+                let finish_ultra = finish_ultra && !retouching && region.is_none();
                 let work = Work {
                     generation: self.generation,
                     samples: if finish_ultra {
@@ -1234,6 +1287,21 @@ impl App {
                         ),
                     stream: self.stream,
                     received: *received,
+                    displayed_original: self
+                        .output
+                        .as_ref()
+                        .filter(|_| {
+                            self.display_uv == UV
+                                && self.before.as_ref().is_some_and(|before| {
+                                    self.after
+                                        .as_ref()
+                                        .is_none_or(|after| before.id() != after.id())
+                                })
+                        })
+                        .map(|frame| Arc::clone(&frame.original)),
+                    preview_limit: ctx
+                        .input(|input| input.max_texture_side as u32)
+                        .clamp(1, 2560),
                 };
                 match self.send.try_send(work) {
                     Ok(()) => {
@@ -1265,7 +1333,7 @@ impl App {
             .filter(|v| matches!(v, 4 | 8 | 16 | 32))
             .unwrap_or(8);
         self.cfg.filters.fusion_frames = target;
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_render();
         self.samples.clear();
         self.held = None;
         self.frozen_edits = FrozenEdits::default();
@@ -1308,7 +1376,7 @@ impl App {
         self.frozen = true;
         self.held = Some((image, count));
         self.last = Some((raw, Instant::now()));
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_render();
         self.pending = true;
         self.notice = if count == 1 {
             "Ultra HD · traitement d’une vue".into()
@@ -1328,11 +1396,12 @@ impl App {
         self.held = None;
         self.samples.clear();
         self.text_base = None;
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_render();
         self.last = None;
         self.output = None;
         self.before = None;
         self.after = None;
+        self.display_uv = UV;
         self.pending = false;
     }
 
@@ -1492,7 +1561,7 @@ impl App {
                     self.frozen = true;
                     self.frozen_edits = FrozenEdits::default();
                     self.last = Some((Arc::new(frame), Instant::now()));
-                    self.generation = self.generation.wrapping_add(1);
+                    self.invalidate_render();
                     self.pending = true;
                     self.phone_photo = Some(PhonePhoto::Rendering {
                         action,
@@ -1546,14 +1615,14 @@ impl App {
         if let Some(output) = &self.output {
             if !self.frozen {
                 self.last = Some((Arc::clone(&output.original), Instant::now()));
-                self.generation = self.generation.wrapping_add(1);
+                self.invalidate_render();
                 self.pending = false;
             }
             self.frozen = !self.frozen;
             if !self.frozen {
                 self.return_text_document();
                 if std::mem::take(&mut self.frozen_edits) != FrozenEdits::default() {
-                    self.generation = self.generation.wrapping_add(1);
+                    self.invalidate_render();
                     self.pending = !self.wanted;
                     self.notice.clear();
                 }
@@ -2032,9 +2101,6 @@ impl App {
                                         for &(tool, icon, label) in row {
                                             let model = tool.model();
                                             let installed = match tool {
-                                                FrozenTool::RegionUpscale => {
-                                                    crate::restoration::Model::Span.installed()
-                                                }
                                                 FrozenTool::RegionRestore => {
                                                     crate::restoration::Model::HurrDeblur
                                                         .installed()
@@ -2054,7 +2120,7 @@ impl App {
                                             let uses_ocr = matches!(tool, FrozenTool::Ocr | FrozenTool::Math);
                                             let needs_runtime = uses_ocr
                                                 || model != crate::restoration::Model::Aucun
-                                                || matches!(tool, FrozenTool::RegionUpscale | FrozenTool::RegionRestore);
+                                                || tool == FrozenTool::RegionRestore;
                                             let unavailable = if !installed {
                                                 Some(if uses_ocr {
                                                     "Modèle absent du dossier ocr. Extrais le ZIP portable au complet."
@@ -2073,15 +2139,21 @@ impl App {
                                                     && self.frozen_edits.corners.is_some())
                                                 || (tool == FrozenTool::Angle
                                                     && self.frozen_edits.angle.is_some());
-                                            if icons::button(
+                                            let response = icons::button(
                                                 ui,
                                                 icon,
                                                 tooltip.as_deref().unwrap_or(label),
                                                 visible && unavailable.is_none(),
                                                 selected,
-                                            )
-                                            .clicked()
+                                            );
+                                            if self.frozen_edits.tool == Some(tool)
+                                                && tool != FrozenTool::RegionUpscale
+                                                && (self.pending || self.busy)
                                             {
+                                                let spot = Rect::from_center_size(response.rect.right_top() + egui::vec2(-8.0, 8.0), egui::Vec2::splat(11.0));
+                                                egui::Spinner::new().color(icons::ACCENT).paint_at(ui, spot);
+                                            }
+                                            if response.clicked() {
                                                 self.select_frozen_tool(tool, label);
                                             }
                                         }
@@ -2139,9 +2211,14 @@ impl App {
     fn render_frozen(&mut self, notice: &str) {
         self.clear_selection();
         self.cfg.comparison = Comparison::Amelioree;
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_render();
         self.pending = self.last.is_some();
         self.notice = notice.into();
+    }
+
+    fn invalidate_render(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.latest_generation.store(self.generation, Relaxed);
     }
 
     fn detect_frozen_page(&mut self) {
@@ -2492,7 +2569,7 @@ impl App {
                 self.held = None;
                 self.samples.clear();
                 self.burst = None;
-                self.generation = self.generation.wrapping_add(1);
+                self.invalidate_render();
                 change_quality_profile(&mut self.cfg, id);
                 self.frozen_edits = FrozenEdits::default();
                 match self.cfg.profile.as_str() {
@@ -3167,7 +3244,7 @@ impl App {
         if self.text_base.is_none() {
             self.text_base = Some(Arc::clone(&frame.original));
         }
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_render();
         self.last = Some((Arc::new(crop), Instant::now()));
         self.pending = true;
         self.cfg.comparison = Comparison::Amelioree;
@@ -3177,7 +3254,7 @@ impl App {
 
     fn return_text_document(&mut self) {
         if let Some(source) = self.text_base.take() {
-            self.generation = self.generation.wrapping_add(1);
+            self.invalidate_render();
             self.last = Some((source, Instant::now()));
             self.pending = true;
         }
@@ -3521,20 +3598,21 @@ impl App {
         ui.add_space(8.0);
         control_card(ui, |ui| {
             control_label(ui, Icon::Camera, "Définition des photos");
-            let mut maximum = self.cfg.phone_full_resolution.unwrap_or(true);
-            choices(
-                ui,
-                "definition-photo-android",
-                &mut maximum,
-                [(true, "Maximum du téléphone"), (false, "Comme la vidéo")],
-            );
-            if maximum != self.cfg.phone_full_resolution.unwrap_or(true) {
-                self.cfg.phone_full_resolution = Some(maximum);
-            }
-            ui.small(if maximum {
-                "Photo et Pause utilisent le capteur et reprennent la mise au point du direct si le téléphone le permet."
-            } else {
-                "Photo et Pause utilisent l’image du direct immédiatement."
+            ui.add_space(4.0);
+            let maximum = self.cfg.phone_full_resolution.unwrap_or(true);
+            ui.columns(2, |columns| {
+                for (column, (value, icon, label)) in columns.iter_mut().zip([
+                    (false, Icon::Live, "Vidéo"),
+                    (true, Icon::Camera, "Photo max"),
+                ]) {
+                    let button = icons::named_button(column, icon, label)
+                        .selected(maximum == value)
+                        .min_size(egui::vec2(column.available_width(), 43.0))
+                        .corner_radius(11);
+                    if column.add(button).clicked() {
+                        self.cfg.phone_full_resolution = Some(value);
+                    }
+                }
             });
         });
         let focus = self
@@ -3650,7 +3728,7 @@ impl App {
             self.samples.clear();
             self.frozen = false;
             self.frozen_edits = FrozenEdits::default();
-            self.generation = self.generation.wrapping_add(1);
+            self.invalidate_render();
             self.pending = false;
             self.rate_sample = (Instant::now(), 0, self.presented);
             self.rates = (0.0, 0.0);
@@ -3871,8 +3949,7 @@ impl App {
             .clicked()
             {
                 if let Some(frame) = &self.output {
-                    let image = image::imageops::thumbnail(&frame.output, 2200, 2200);
-                    self.start_ocr(image, ocr::Mode::Text);
+                    self.start_ocr(Arc::clone(&frame.output), ocr::Mode::Text);
                 }
             }
             if tool_row(
@@ -3923,7 +4000,7 @@ impl App {
         }
     }
 
-    fn start_ocr(&mut self, image: RgbaImage, mode: ocr::Mode) {
+    fn start_ocr(&mut self, image: Arc<RgbaImage>, mode: ocr::Mode) {
         if self.ocr_result.is_some() {
             return;
         }
@@ -3939,7 +4016,12 @@ impl App {
         self.pane = Some(Pane::Ocr);
         self.last_pane = Pane::Ocr;
         thread::spawn(move || {
-            let _ = send.send(ocr::read(&image, mode));
+            let input = if mode == ocr::Mode::Text && image.width().max(image.height()) > 2200 {
+                thumbnail_fit(&image, 2200)
+            } else {
+                Cow::Borrowed(image.as_ref())
+            };
+            let _ = send.send(ocr::read(&input, mode));
             ctx.request_repaint();
         });
     }
@@ -3948,6 +4030,8 @@ impl App {
         if !self.frozen || self.output.is_none() {
             return;
         }
+        self.invalidate_render();
+        self.pending = false;
         self.clear_selection();
         self.frozen_edits.corner_draft = None;
         self.frozen_edits.editor = None;
@@ -3971,21 +4055,40 @@ impl App {
         let (Some(rect), Some(frame)) = (self.selection, &self.output) else {
             return;
         };
-        let Some(image) = crop_region(&frame.output, rect) else {
+        let Some((image, crop_uv)) = crop_region(&frame.output, rect) else {
             self.notice = "Sélection trop petite.".into();
             return;
         };
         match action {
-            RegionAction::Text => self.start_ocr(image, ocr::Mode::Text),
-            RegionAction::Formula => self.start_ocr(image, ocr::Mode::Formula),
-            RegionAction::Upscale | RegionAction::Restore => {
-                let tool = if matches!(action, RegionAction::Upscale) {
-                    FrozenTool::Upscale
-                } else {
-                    FrozenTool::Deblur
-                };
+            RegionAction::Text => self.start_ocr(Arc::new(image), ocr::Mode::Text),
+            RegionAction::Formula => self.start_ocr(Arc::new(image), ocr::Mode::Formula),
+            RegionAction::Upscale => {
+                self.invalidate_render();
+                self.pending = true;
+                let region = Arc::new(image);
                 self.frozen_edits = FrozenEdits {
-                    tool: Some(tool),
+                    tool: Some(FrozenTool::RegionUpscale),
+                    region: Some(Arc::clone(&region)),
+                    ..FrozenEdits::default()
+                };
+                if let Some(frame) = &mut self.output {
+                    frame.base = Arc::clone(&region);
+                    frame.original = Arc::clone(&region);
+                    frame.output = region;
+                    frame.generation = self.generation;
+                    frame.model = None;
+                    frame.page_cropped = false;
+                    frame.restored = false;
+                    frame.upscaled = false;
+                }
+                self.before = self.after.clone();
+                self.display_uv = sub_rect(self.display_uv, crop_uv);
+                self.notice.clear();
+                self.ctx.request_repaint();
+            }
+            RegionAction::Restore => {
+                self.frozen_edits = FrozenEdits {
+                    tool: Some(FrozenTool::Deblur),
                     region: Some(Arc::new(image)),
                     ..FrozenEdits::default()
                 };
@@ -4175,8 +4278,8 @@ impl App {
             return;
         };
         let combined;
-        let image = match export {
-            Export::Originale => &*frame.original,
+        let image: &RgbaImage = match export {
+            Export::Originale => &frame.original,
             Export::Selection => {
                 let Some(rect) = self.selection else {
                     self.notice = "Sélectionnez une zone avant de prendre la photo".into();
@@ -4187,8 +4290,9 @@ impl App {
                 let y = (rect.min.y * h as f32).floor() as u32;
                 let right = ((rect.max.x * w as f32).ceil() as u32).min(w);
                 let bottom = ((rect.max.y * h as f32).ceil() as u32).min(h);
-                combined = image::imageops::crop_imm(&frame.output, x, y, right - x, bottom - y)
-                    .to_image();
+                combined =
+                    image::imageops::crop_imm(frame.output.as_ref(), x, y, right - x, bottom - y)
+                        .to_image();
                 &combined
             }
             Export::Amelioree => &frame.output,
@@ -4205,7 +4309,7 @@ impl App {
                     image::Rgba([0, 0, 0, 255]),
                 );
                 image::imageops::replace(&mut pair, a.as_ref(), 0, 0);
-                image::imageops::replace(&mut pair, b, i64::from(a.width()), 0);
+                image::imageops::replace(&mut pair, b.as_ref(), i64::from(a.width()), 0);
                 combined = pair;
                 &combined
             }
@@ -4375,10 +4479,12 @@ impl App {
                             .pointer
                             .button_double_clicked(egui::PointerButton::Primary)
                     });
+                let display_uv = self.display_uv;
+                let size = |tex: &TextureHandle| tex.size_vec2() * display_uv.size();
                 let paint = |ui: &egui::Ui, tex: &TextureHandle, rect: Rect| {
                     ui.painter().add(
                         egui::epaint::RectShape::filled(rect, 12, Color32::WHITE)
-                            .with_texture(tex.id(), UV),
+                            .with_texture(tex.id(), display_uv),
                     );
                     ui.painter().rect_stroke(
                         rect,
@@ -4393,7 +4499,7 @@ impl App {
                 let area = area.shrink(if self.cfg.toolbar_collapsed { 0.0 } else { 7.0 });
                 if self.frozen {
                     if let Some(corners) = &mut self.frozen_edits.corner_draft {
-                        let rect = projection::fit(area, before.size_vec2());
+                        let rect = projection::fit(area, size(&before));
                         paint(ui, &before, rect);
                         draw_document_handles(ui, rect, corners);
                         return;
@@ -4406,8 +4512,8 @@ impl App {
                     );
                     let right =
                         Rect::from_min_max(Pos2::new(area.center().x + 4.0, area.top()), area.max);
-                    paint(ui, &before, projection::fit(left, before.size_vec2()));
-                    let rect = projection::fit(right, after.size_vec2());
+                    paint(ui, &before, projection::fit(left, size(&before)));
+                    let rect = projection::fit(right, size(&after));
                     paint(ui, &after, rect);
                     rect
                 } else {
@@ -4416,7 +4522,7 @@ impl App {
                     } else {
                         &after
                     };
-                    let rect = projection::fit(area, tex.size_vec2());
+                    let rect = projection::fit(area, size(tex));
                     paint(ui, tex, rect);
                     if comparison == Comparison::Separateur {
                         let x = rect.left() + rect.width() * self.split;
@@ -4440,8 +4546,8 @@ impl App {
                         let clip = Rect::from_min_max(rect.min, Pos2::new(x, rect.bottom()));
                         ui.painter().with_clip_rect(clip).image(
                             before.id(),
-                            projection::fit(rect, before.size_vec2()),
-                            UV,
+                            projection::fit(rect, size(&before)),
+                            display_uv,
                             Color32::WHITE,
                         );
                         ui.painter().line_segment(
@@ -4499,7 +4605,7 @@ impl App {
                         };
                         ui.painter().add(
                             egui::epaint::RectShape::filled(lens, 28, Color32::WHITE)
-                                .with_texture(tex.id(), uv),
+                                .with_texture(tex.id(), sub_rect(display_uv, uv)),
                         );
                         ui.painter().rect_stroke(
                             lens,
@@ -4542,6 +4648,11 @@ impl App {
                 projection::draw(
                     view,
                     self.projection_hold.as_ref().or(self.after.as_ref()),
+                    if self.projection_hold.is_some() {
+                        UV
+                    } else {
+                        self.display_uv
+                    },
                     &self.annotations,
                     self.curtain,
                     self.projection_zoom,
@@ -4685,6 +4796,7 @@ impl eframe::App for App {
             projection::draw(
                 ctx,
                 self.after.as_ref(),
+                self.display_uv,
                 &self.annotations,
                 Curtain::Image,
                 1.0,
@@ -5234,7 +5346,12 @@ fn choices<T: Copy + PartialEq, const N: usize>(
         });
 }
 
-fn crop_region(frame: &RgbaImage, rect: Rect) -> Option<RgbaImage> {
+fn sub_rect(parent: Rect, child: Rect) -> Rect {
+    let point = |p: Pos2| parent.min + p.to_vec2() * parent.size();
+    Rect::from_min_max(point(child.min), point(child.max))
+}
+
+fn crop_region(frame: &RgbaImage, rect: Rect) -> Option<(RgbaImage, Rect)> {
     let (width, height) = frame.dimensions();
     let x = (rect.left().clamp(0.0, 1.0) * width as f32).floor() as u32;
     let y = (rect.top().clamp(0.0, 1.0) * height as f32).floor() as u32;
@@ -5242,7 +5359,25 @@ fn crop_region(frame: &RgbaImage, rect: Rect) -> Option<RgbaImage> {
     let bottom = ((rect.bottom().clamp(0.0, 1.0) * height as f32).ceil() as u32).min(height);
     let w = right.saturating_sub(x);
     let h = bottom.saturating_sub(y);
-    (w >= 8 && h >= 8).then(|| image::imageops::crop_imm(frame, x, y, w, h).to_image())
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let stride = width as usize * 4;
+    let row = x as usize * 4..right as usize * 4;
+    let mut bytes = Vec::with_capacity(w as usize * h as usize * 4);
+    for pixels in frame
+        .as_raw()
+        .chunks_exact(stride)
+        .skip(y as usize)
+        .take(h as usize)
+    {
+        bytes.extend_from_slice(&pixels[row.clone()]);
+    }
+    let uv = Rect::from_min_max(
+        Pos2::new(x as f32 / width as f32, y as f32 / height as f32),
+        Pos2::new(right as f32 / width as f32, bottom as f32 / height as f32),
+    );
+    RgbaImage::from_raw(w, h, bytes).map(|image| (image, uv))
 }
 
 fn draw_document_handles(ui: &egui::Ui, image: Rect, corners: &mut crate::perspective::Corners) {
@@ -5303,18 +5438,41 @@ fn texture(
     name: &str,
     source: &RgbaImage,
 ) -> TextureHandle {
-    let limit = ctx.input(|input| input.max_texture_side) as u32;
-    let limited;
-    let image = if source.width().max(source.height()) > limit {
-        limited = image::imageops::thumbnail(source, limit, limit);
-        &limited
-    } else {
-        source
-    };
-    let data = egui::ColorImage::from_rgba_unmultiplied(
+    let limit = ctx
+        .input(|input| input.max_texture_side as u32)
+        .clamp(1, 2560);
+    upload_texture(ctx, existing, name, preview_image(source, limit))
+}
+
+fn preview_image(source: &RgbaImage, limit: u32) -> egui::ColorImage {
+    let image = thumbnail_fit(source, limit);
+    egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         image.as_raw(),
-    );
+    )
+}
+
+fn thumbnail_fit(source: &RgbaImage, limit: u32) -> Cow<'_, RgbaImage> {
+    let (width, height) = source.dimensions();
+    let longest = width.max(height);
+    if longest <= limit {
+        return Cow::Borrowed(source);
+    }
+    let scale =
+        |side: u32| ((u64::from(side) * u64::from(limit)) / u64::from(longest)).max(1) as u32;
+    Cow::Owned(image::imageops::thumbnail(
+        source,
+        scale(width),
+        scale(height),
+    ))
+}
+
+fn upload_texture(
+    ctx: &Context,
+    existing: Option<TextureHandle>,
+    name: &str,
+    data: egui::ColorImage,
+) -> TextureHandle {
     if let Some(mut existing) = existing {
         existing.set(data, egui::TextureOptions::LINEAR);
         existing
@@ -5579,6 +5737,26 @@ fn theme(ctx: &Context, light: bool) {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn zone_zoom_keeps_exact_pixels_and_maps_a_nested_selection() {
+        let image = RgbaImage::from_fn(32, 32, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+        let middle = Rect::from_min_max(Pos2::new(0.25, 0.25), Pos2::new(0.75, 0.75));
+        let (selected, uv) = crop_region(&image, middle).unwrap();
+        assert_eq!(uv, middle);
+        assert_eq!(selected.dimensions(), (16, 16));
+        let (inner, inner_uv) = crop_region(&selected, middle).unwrap();
+        assert_eq!(sub_rect(uv, inner_uv).min, Pos2::new(0.375, 0.375));
+        assert_eq!(inner[(0, 0)], image[(12, 12)]);
+        assert_eq!(inner[(7, 7)], image[(19, 19)]);
+    }
+
+    #[test]
+    fn preview_reduces_upload_size_without_stretching_the_source() {
+        let image = RgbaImage::new(400, 300);
+        assert_eq!(preview_image(&image, 256).size, [256, 192]);
+        assert_eq!(image.dimensions(), (400, 300));
+    }
 
     #[test]
     fn fullscreen_uses_the_whole_viewport_without_chrome_and_escape_restores_the_drawer() {
@@ -6094,6 +6272,7 @@ mod neural_panel_tests {
             &source,
             Instant::now(),
             true,
+            || false,
         );
         let (restored, _, _) = restored.unwrap_or_else(|| panic!("{status:?}"));
         assert_eq!(restored.dimensions(), source.dimensions());

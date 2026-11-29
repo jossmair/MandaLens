@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## 0.17.5
+
+- Agrandir une zone affiche le détail dès la fin de la sélection. Le bouton IA ×2 reste disponible ensuite.
+- Les aperçus des grandes images se préparent en arrière-plan. Les calculs neuronaux abandonnés s’interrompent entre deux tuiles. Un indicateur signale les retouches en cours.
+- Le panneau Android propose deux boutons illustrés pour la définition des captures.
+
 ## 0.17.4
 
 - Un chevron sous Pause replie ou déplie les outils de l’image figée. Les icônes grisées expliquent au survol quelle ressource manque.

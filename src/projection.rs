@@ -74,6 +74,7 @@ pub const UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
 pub fn draw(
     ctx: &egui::Context,
     image: Option<&TextureHandle>,
+    uv: Rect,
     annotation: &crate::annotations::Annotations,
     curtain: Curtain,
     zoom: f32,
@@ -90,10 +91,10 @@ pub fn draw(
             if curtain == Curtain::Image {
                 if let Some(image) = image {
                     let avail = ui.max_rect();
-                    let fitted = fit(avail, image.size_vec2());
+                    let fitted = fit(avail, image.size_vec2() * uv.size());
                     let rect = Rect::from_center_size(fitted.center(), fitted.size() * zoom);
                     let painter = ui.painter().with_clip_rect(avail);
-                    painter.image(image.id(), rect, UV, Color32::WHITE);
+                    painter.image(image.id(), rect, uv, Color32::WHITE);
                     annotation.paint(&painter, rect);
                     if let Some(position) = &mut curtain_position {
                         reveal(ui, rect, position);

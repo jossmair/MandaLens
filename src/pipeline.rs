@@ -355,13 +355,31 @@ impl Pipeline {
         let mut used = false;
         let mut failure = None;
         if let Some(tone) = self.tone(&out, s) {
-            if let Some(gpu) = gpu.filter(|gpu| gpu.preferred(engine, out.as_raw().len() / 4)) {
+            let grayscale_only = tone.saturation == 0.0
+                && tone.gains == [1.0; 3]
+                && tone.shifts == [0.0; 3]
+                && !tone.invert
+                && tone
+                    .lut
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &value)| index == usize::from(value));
+            if grayscale_only {
+                out.par_chunks_exact_mut(4)
+                    .with_min_len(4096)
+                    .for_each(|pixel| {
+                        let gray = luma(pixel);
+                        pixel[..3].fill(gray);
+                    });
+            } else if let Some(gpu) =
+                gpu.filter(|gpu| gpu.preferred(engine, out.as_raw().len() / 4))
+            {
                 match gpu.tone(&mut out, &tone) {
                     Ok(()) => used = true,
                     Err(error) => failure = Some(error),
                 }
             }
-            if !used {
+            if !used && !grayscale_only {
                 apply_tone(&mut out, &tone);
             }
         }
