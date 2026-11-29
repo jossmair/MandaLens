@@ -49,8 +49,18 @@ Flattener Gate a donné une IoU médiane nulle sur 30 feuilles à motifs simples
 
 Les exports à forme fixe ont été évalués sur 79 autres extraits du même jeu, de 112 × 112 px. L’entrée a été complétée par réflexion jusqu’à la forme requise par le graphe. QuickSRNetSmall ×4 a obtenu 18,07 dB contre 18,24 dB pour le bicubique, SESR-M5 ×4 18,01 dB contre 18,24 dB, et PAN INT8 ×2 19,10 dB contre 19,72 dB. Les latences médianes étaient respectivement de 5,81, 47,29 et 21,45 ms.
 
-Versta GlyphMatte, Document Gate Keeper v0.5 et SAFMN restent à évaluer sur les copies et les symboles manuscrits. Les deux collections ONNX ont servi à localiser des modèles précis, sous les licences propres à chaque poids. DocRes avait déjà fait l’objet d’un essai dans le [rapport Fusion HD](rapport-fusion-hd.md).
+Les deux collections ONNX ont servi à localiser des modèles précis, sous les licences propres à chaque poids. DocRes avait déjà fait l’objet d’un essai dans le [rapport Fusion HD](rapport-fusion-hd.md).
 [Flattener](https://github.com/deveworld/flattener) · [Versta](https://huggingface.co/Neurora/versta-glyphmatte) · [Gate Keeper](https://huggingface.co/Inceptive/document-gate-keeper-v0.5) · [QuickSRNetSmall](https://huggingface.co/qualcomm/QuickSRNetSmall) · [SESR-M5](https://huggingface.co/qualcomm/SESR-M5) · [PAN](https://huggingface.co/amd/PAN)
+
+### Vérifications complémentaires
+
+| Candidat | Résultat local |
+| --- | --- |
+| SAFMN DF2K ×2 | 19,23 dB contre 19,75 dB pour le bicubique, sur 79 extraits de 128 × 96 px. Médiane CPU de 25,90 ms. |
+| Versta GlyphMatte | Les quatre sorties encre, épaisseur, premier plan et fond sont finies sur une bande de 384 × 48 px. L’exactitude du masque sur de vraies écritures reste à mesurer. |
+| Document Gate Keeper v0.5 | Probabilité « lisible » de 0,71 sur la mire nette, puis 0,32, 0,27 et 0,33 après flou gaussien croissant (σ = 2, 5 et 12 px). Ce test utilise une seule page imprimée, avec la normalisation et le cadrage de la fiche du modèle. |
+
+Ces trois modèles restent hors du portable 0.17.0. [Poids SAFMN](https://huggingface.co/Meloo/SAFMN/tree/main) · [Versta GlyphMatte](https://huggingface.co/Neurora/versta-glyphmatte) · [Document Gate Keeper](https://huggingface.co/Inceptive/document-gate-keeper-v0.5)
 
 ## Reproduire
 
