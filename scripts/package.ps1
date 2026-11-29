@@ -42,6 +42,12 @@ try {
         }
     }
     $index | Set-Content -Encoding UTF8 (Join-Path $licenses.FullName 'DEPENDANCES.txt')
+    $required = @('uvdoc.onnx','doc-unet-bc16.onnx','span-x2.onnx','hurr-deblur.onnx','runtime/onnxruntime.dll')
+    foreach ($name in $required) {
+        if (!(Test-Path -LiteralPath "assets/neural/$name" -PathType Leaf)) {
+            throw "Ressource de la palette d’image figée absente : assets/neural/$name"
+        }
+    }
     $archive = "dist/MandaLens-$($package.version)-windows-x64-$stamp.zip"
     Compress-Archive -LiteralPath $portable.FullName -DestinationPath $archive
     $zip = [IO.Compression.ZipFile]::Open((Resolve-Path -LiteralPath $archive).Path, [IO.Compression.ZipArchiveMode]::Update)

@@ -10,6 +10,8 @@ import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
@@ -61,10 +63,7 @@ public final class MandaLensPhoto {
         if (!"front".equals(args[0]) && !"back".equals(args[0])) {
             throw new IllegalArgumentException("Expected back/front and focus");
         }
-        int focus = Integer.parseInt(args[1]);
-        if (focus < -1 || focus > 100) {
-            throw new IllegalArgumentException("Invalid focus");
-        }
+        Focus focus = Focus.parse(args[1]);
         int facing = "front".equals(args[0]) ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK;
         if (Looper.myLooper() == null) {
             Looper.prepare();
@@ -80,7 +79,7 @@ public final class MandaLensPhoto {
         throw new IOException("Camera unavailable");
     }
 
-    private static byte[] photograph(CameraManager manager, String id, CameraCharacteristics camera, int focus) throws Exception {
+    private static byte[] photograph(CameraManager manager, String id, CameraCharacteristics camera, Focus focus) throws Exception {
         List<StillSize> sizes = new ArrayList<>();
         collectSizes(sizes, camera.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP), false);
         collectSizes(sizes, camera.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION), true);
@@ -160,7 +159,7 @@ public final class MandaLensPhoto {
         }
     }
 
-    private static byte[] capture(CameraDevice device, CameraCharacteristics camera, StillSize size, int focus, Handler handler)
+    private static byte[] capture(CameraDevice device, CameraCharacteristics camera, StillSize size, Focus focus, Handler handler)
             throws Exception {
         try (ImageReader reader = ImageReader.newInstance(size.size.getWidth(), size.size.getHeight(), ImageFormat.JPEG, 1)) {
             OutputConfiguration output = new OutputConfiguration(reader.getSurface());
@@ -200,38 +199,106 @@ public final class MandaLensPhoto {
                 }
                 int[] modes = camera.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
                 Float minimum = camera.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
-                if (focus >= 0 && minimum != null && minimum > 0 && hasMode(modes, CaptureRequest.CONTROL_AF_MODE_OFF)) {
+                Float distance = null;
+                if (Float.isFinite(focus.value) && minimum != null && minimum > 0 && hasMode(modes, CaptureRequest.CONTROL_AF_MODE_OFF)) {
+                    distance = focus.distance(minimum);
                     request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
-                    request.set(CaptureRequest.LENS_FOCUS_DISTANCE, minimum * focus / 100f);
+                    request.set(CaptureRequest.LENS_FOCUS_DISTANCE, distance);
                 } else if (hasMode(modes, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
                     request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
                 }
-
-                CompletableFuture<byte[]> jpeg = new CompletableFuture<>();
-                reader.setOnImageAvailableListener(source -> {
-                    try (Image image = source.acquireNextImage()) {
-                        if (image != null) {
-                            ByteBuffer buffer = image.getPlanes()[0].getBuffer();
-                            if (buffer.remaining() > MAX_BYTES) {
-                                jpeg.completeExceptionally(new IOException("JPEG size exceeds budget"));
-                                return;
-                            }
-                            byte[] bytes = new byte[buffer.remaining()];
-                            buffer.get(bytes);
-                            jpeg.complete(bytes);
-                        }
-                    } catch (RuntimeException error) {
-                        jpeg.completeExceptionally(error);
+                CaptureRequest shot = request.build();
+                Shot result = captureJpeg(session, reader, shot, handler);
+                if (distance != null && !result.matchesFocus(distance)) {
+                    result = captureJpeg(session, reader, shot, handler);
+                    if (!result.matchesFocus(distance)) {
+                        throw new IOException("Lens did not reach requested focus");
                     }
-                }, handler);
-                session.capture(request.build(), new CameraCaptureSession.CaptureCallback() {
-                    @Override
-                    public void onCaptureFailed(CameraCaptureSession session, CaptureRequest request, CaptureFailure failure) {
-                        jpeg.completeExceptionally(new IOException("Could not capture JPEG"));
-                    }
-                }, handler);
-                return jpeg.get(6, TimeUnit.SECONDS);
+                }
+                Log.i(TAG, "Focus requested: " + distance + ", reported: " + result.distance);
+                return result.jpeg;
             }
+        }
+    }
+
+    private static Shot captureJpeg(CameraCaptureSession session, ImageReader reader, CaptureRequest request, Handler handler) throws Exception {
+        CompletableFuture<byte[]> jpeg = new CompletableFuture<>();
+        CompletableFuture<TotalCaptureResult> metadata = new CompletableFuture<>();
+        reader.setOnImageAvailableListener(source -> {
+            try (Image image = source.acquireNextImage()) {
+                if (image != null) {
+                    ByteBuffer buffer = image.getPlanes()[0].getBuffer();
+                    if (buffer.remaining() > MAX_BYTES) {
+                        jpeg.completeExceptionally(new IOException("JPEG size exceeds budget"));
+                        return;
+                    }
+                    byte[] bytes = new byte[buffer.remaining()];
+                    buffer.get(bytes);
+                    jpeg.complete(bytes);
+                }
+            } catch (RuntimeException error) {
+                jpeg.completeExceptionally(error);
+            }
+        }, handler);
+        session.capture(request, new CameraCaptureSession.CaptureCallback() {
+            @Override
+            public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
+                metadata.complete(result);
+            }
+
+            @Override
+            public void onCaptureFailed(CameraCaptureSession session, CaptureRequest request, CaptureFailure failure) {
+                jpeg.completeExceptionally(new IOException("Could not capture JPEG"));
+            }
+        }, handler);
+        try {
+            byte[] bytes = jpeg.get(6, TimeUnit.SECONDS);
+            return new Shot(bytes, metadata.get(1, TimeUnit.SECONDS));
+        } finally {
+            reader.setOnImageAvailableListener(null, null);
+        }
+    }
+
+    private static final class Shot {
+        final byte[] jpeg;
+        final Float distance;
+        final boolean moving;
+
+        Shot(byte[] jpeg, TotalCaptureResult result) {
+            this.jpeg = jpeg;
+            this.distance = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
+            this.moving = Integer.valueOf(CaptureResult.LENS_STATE_MOVING).equals(result.get(CaptureResult.LENS_STATE));
+        }
+
+        boolean matchesFocus(float requested) {
+            return !moving && (distance == null || Math.abs(requested - distance) <= Math.max(0.15f, requested * 0.08f));
+        }
+    }
+
+    private static final class Focus {
+        final float value;
+        final boolean relative;
+
+        Focus(float value, boolean relative) {
+            this.value = value;
+            this.relative = relative;
+        }
+
+        static Focus parse(String input) {
+            if ("-1".equals(input)) {
+                return new Focus(Float.NaN, false);
+            }
+            String prefix = "distance:";
+            boolean relative = !input.startsWith(prefix);
+            float value = relative ? Integer.parseInt(input) : Float.parseFloat(input.substring(prefix.length()));
+            if (!Float.isFinite(value) || value < 0 || (relative && value > 100)) {
+                throw new IllegalArgumentException("Invalid focus");
+            }
+            return new Focus(value, relative);
+        }
+
+        float distance(float minimum) {
+            return relative ? minimum * value / 100f : Math.min(minimum, value);
         }
     }
 

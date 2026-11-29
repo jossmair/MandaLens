@@ -24,6 +24,7 @@ pub struct Config {
     pub filters: Settings,
     pub light: bool,
     pub rail_collapsed: bool,
+    pub frozen_tools_collapsed: bool,
     pub toolbar_collapsed: bool,
     pub destination: Option<PathBuf>,
     pub projector: usize,

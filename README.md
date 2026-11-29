@@ -11,9 +11,9 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 &nbsp;·&nbsp; <a href="#compiler-depuis-les-sources">Code et compilation</a>
 </p>
 
-![MandaLens avec une feuille de géométrie figée et la transcription de sa formule.](docs/media/mandalens-ocr-0173.png)
+![Le chevron sous Pause et la palette de l’image figée dans MandaLens.](docs/media/mandalens-palette-0174.png)
 
-<sub>Après Pause, la palette donne accès aux retouches, à la lecture du texte et à la transcription des formules en LaTeX.</sub>
+<sub>Le chevron sous Pause replie ou déplie les outils sans reprendre le direct.</sub>
 
 ### De la caméra au tableau
 
@@ -28,6 +28,10 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 
 <details>
 <summary>Voir le redressement, la comparaison et le plein écran</summary>
+
+![Les outils de l’image figée repliés, avec le chevron disponible.](docs/media/mandalens-palette-0174-repliee.png)
+
+![Transcription d’une formule en LaTeX.](docs/media/mandalens-ocr-0173.png)
 
 ![Les quatre poignées du redressement manuel encadrent la feuille.](docs/media/mandalens-redressement-0172.png)
 
@@ -48,7 +52,7 @@ La barre de gauche donne accès à la **Loupe pédagogique** et au **Cache progr
 
 **Espace** fige l’image. Dans la palette à droite de Pause, **Redresser la feuille** propose un cadrage automatique ou un réglage par quatre poignées. **Lire et copier** extrait le texte. Pour une expression mathématique, clique sur **Lire une formule** et encadre-la seule. Le résultat LaTeX se modifie avant de le copier.
 
-Avec un téléphone Android compatible, **Photo** et **Pause** demandent une prise de vue JPEG au capteur. Le téléphone utilisé pour vérifier cette version a fourni 4 096 × 3 072 pixels avec un direct de 1 920 × 1 440. [Fonctionnement et mesures de la photo Android et de l’OCR](docs/ocr-et-photo-android.md).
+Dans **Téléphone Android → Définition des photos**, choisissez **Comme la vidéo** ou **Maximum du téléphone**. En définition maximale, MandaLens reprend le réglage manuel ou la distance communiquée par l’autofocus du direct. Le téléphone de test a fourni un JPEG de 4 096 × 3 072 et conservé la distance mesurée en vidéo. [Fonctionnement et mesures de la photo Android et de l’OCR](docs/ocr-et-photo-android.md).
 
 [Voir les mesures et les limites des traitements sur 237 documents](docs/essais-documents-0.17.md).
 

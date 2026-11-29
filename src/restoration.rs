@@ -79,13 +79,18 @@ fn directory() -> Option<PathBuf> {
     Some(exe.parent()?.join("neural"))
 }
 
+fn runtime_path() -> Option<PathBuf> {
+    directory().map(|dir| dir.join("runtime").join("onnxruntime.dll"))
+}
+
+pub(crate) fn runtime_installed() -> bool {
+    runtime_path().is_some_and(|path| path.is_file())
+}
+
 pub(crate) fn init() -> Result<(), String> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
-        let runtime = directory()
-            .ok_or("Dossier de modèles introuvable")?
-            .join("runtime")
-            .join("onnxruntime.dll");
+        let runtime = runtime_path().ok_or("Dossier de modèles introuvable")?;
         if !runtime.is_file() {
             return Err("ONNX Runtime absent du dossier neural/runtime".into());
         }

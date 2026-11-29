@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## 0.17.4
+
+- Un chevron sous Pause replie ou déplie les outils de l’image figée. Les icônes grisées expliquent au survol quelle ressource manque.
+- Le panneau Téléphone permet de choisir entre la résolution vidéo et la résolution photo maximale.
+- La photo maximale reprend le réglage manuel de l’objectif ou la distance mesurée signalée par l’autofocus vidéo.
+
 ## 0.17.3
 
 - La palette de l’image figée propose l’OCR local, la transcription mathématique en LaTeX et deux outils pour agrandir ou déflouter une zone sélectionnée.

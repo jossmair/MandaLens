@@ -173,6 +173,8 @@ enum PhonePhoto {
     Waiting {
         action: PhoneAction,
         serial: String,
+        options: android::Options,
+        focus: android::PhotoFocus,
     },
     Taking {
         action: PhoneAction,
@@ -1434,16 +1436,26 @@ impl App {
         let Some(capture) = &self.capture else {
             return false;
         };
-        let Some(serial) = capture.focus.as_ref().and_then(|control| control.serial()) else {
+        let Some(control) = &capture.focus else {
             return false;
         };
+        let Some(serial) = control.serial() else {
+            return false;
+        };
+        let options = self.cfg.android_camera;
+        let focus = control.photo_focus(options);
         capture.stop();
         self.focus_sweep = None;
         self.burst = None;
         self.held = None;
         self.samples.clear();
         self.clear_selection();
-        self.phone_photo = Some(PhonePhoto::Waiting { action, serial });
+        self.phone_photo = Some(PhonePhoto::Waiting {
+            action,
+            serial,
+            options,
+            focus,
+        });
         self.notice = "Prise de vue haute définition sur le téléphone…".into();
         self.ctx.request_repaint();
         true
@@ -1451,14 +1463,18 @@ impl App {
 
     fn poll_phone_photo(&mut self, ctx: &Context) {
         match self.phone_photo.take() {
-            Some(PhonePhoto::Waiting { action, serial }) if self.capture.is_none() => {
-                let options = self.cfg.android_camera;
+            Some(PhonePhoto::Waiting {
+                action,
+                serial,
+                options,
+                focus,
+            }) if self.capture.is_none() => {
                 let (send, result) = mpsc::channel();
                 let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let token = Arc::clone(&cancel);
                 let repaint = ctx.clone();
                 thread::spawn(move || {
-                    let _ = send.send(android::photo(options, serial, &token));
+                    let _ = send.send(android::photo(options, focus, serial, &token));
                     repaint.request_repaint();
                 });
                 self.phone_photo = Some(PhonePhoto::Taking {
@@ -1864,7 +1880,8 @@ impl App {
                     });
                 });
         });
-        self.frozen_tools(ctx, anchor.filter(|_| !self.cfg.rail_collapsed));
+        let show_frozen_tools = !self.cfg.rail_collapsed && !self.cfg.frozen_tools_collapsed;
+        self.frozen_tools(ctx, anchor.filter(|_| show_frozen_tools));
     }
 
     fn tools_actions(&mut self, ui: &mut egui::Ui) -> Option<Rect> {
@@ -1945,6 +1962,21 @@ impl App {
                     _ => unreachable!(),
                 }
             }
+            if matches!(icon, Icon::Pause) && self.frozen && ready {
+                use std::f32::consts::FRAC_PI_2;
+                let (angle, label) = if self.cfg.frozen_tools_collapsed {
+                    (FRAC_PI_2, "Déplier les outils de l’image figée")
+                } else {
+                    (-FRAC_PI_2, "Replier les outils de l’image figée")
+                };
+                if icons::chevron(ui, angle, label).clicked() {
+                    self.cfg.frozen_tools_collapsed = !self.cfg.frozen_tools_collapsed;
+                    if self.cfg.frozen_tools_collapsed {
+                        self.frozen_edits.editor = None;
+                        self.frozen_edits.corner_draft = None;
+                    }
+                }
+            }
         }
         pause
     }
@@ -1971,6 +2003,7 @@ impl App {
             .top()
             .min(bounds.bottom() - height - 5.0)
             .max(bounds.top());
+        let runtime_installed = crate::restoration::runtime_installed();
         let rail = egui::Area::new(id)
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(left - 88.0 * (1.0 - progress), top))
@@ -2018,6 +2051,22 @@ impl App {
                                                         || model.installed()
                                                 }
                                             };
+                                            let uses_ocr = matches!(tool, FrozenTool::Ocr | FrozenTool::Math);
+                                            let needs_runtime = uses_ocr
+                                                || model != crate::restoration::Model::Aucun
+                                                || matches!(tool, FrozenTool::RegionUpscale | FrozenTool::RegionRestore);
+                                            let unavailable = if !installed {
+                                                Some(if uses_ocr {
+                                                    "Modèle absent du dossier ocr. Extrais le ZIP portable au complet."
+                                                } else {
+                                                    "Modèle absent du dossier neural. Extrais le ZIP portable au complet."
+                                                })
+                                            } else if needs_runtime && !runtime_installed {
+                                                Some("Moteur local absent. Extrais le ZIP portable au complet.")
+                                            } else {
+                                                None
+                                            };
+                                            let tooltip = unavailable.map(|reason| format!("{label} · {reason}"));
                                             let selected = self.frozen_edits.tool == Some(tool)
                                                 || self.frozen_edits.editor == Some(tool)
                                                 || (tool == FrozenTool::Straighten
@@ -2027,8 +2076,8 @@ impl App {
                                             if icons::button(
                                                 ui,
                                                 icon,
-                                                label,
-                                                visible && installed,
+                                                tooltip.as_deref().unwrap_or(label),
+                                                visible && unavailable.is_none(),
                                                 selected,
                                             )
                                             .clicked()
@@ -3469,6 +3518,25 @@ impl App {
             }
         });
         let before = self.cfg.android_camera;
+        ui.add_space(8.0);
+        control_card(ui, |ui| {
+            control_label(ui, Icon::Camera, "Définition des photos");
+            let mut maximum = self.cfg.phone_full_resolution.unwrap_or(true);
+            choices(
+                ui,
+                "definition-photo-android",
+                &mut maximum,
+                [(true, "Maximum du téléphone"), (false, "Comme la vidéo")],
+            );
+            if maximum != self.cfg.phone_full_resolution.unwrap_or(true) {
+                self.cfg.phone_full_resolution = Some(maximum);
+            }
+            ui.small(if maximum {
+                "Photo et Pause utilisent le capteur et reprennent la mise au point du direct si le téléphone le permet."
+            } else {
+                "Photo et Pause utilisent l’image du direct immédiatement."
+            });
+        });
         let focus = self
             .capture
             .as_ref()
@@ -3568,13 +3636,6 @@ impl App {
                 [(24, "24 i/s"), (30, "30 i/s"), (60, "60 i/s")],
             );
         });
-        let mut native_photo = self.cfg.phone_full_resolution.unwrap_or(true);
-        if ui.checkbox(&mut native_photo, "Photo et Pause en haute définition")
-            .on_hover_text("Demande un JPEG à l’appareil photo du téléphone. Le direct reprend après une photo.")
-            .changed()
-        {
-            self.cfg.phone_full_resolution = Some(native_photo);
-        }
         let after = self.cfg.android_camera;
         if active
             && (before.facing != after.facing

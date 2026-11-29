@@ -45,7 +45,7 @@
          if (sendStreamMeta) {
              headerBuffer.clear();
  
-@@ -96,7 +96,7 @@
+@@ -96,9 +96,20 @@
              if (isClientResize) {
                  flags |= 1;
              }
@@ -53,7 +53,20 @@
 +            headerBuffer.putInt(flags | extensionFlags);
              headerBuffer.putInt(width);
              headerBuffer.putInt(height);
++            headerBuffer.flip();
++            IO.writeFully(fd, headerBuffer);
++        }
++    }
++
++    public void writeMandaLensFocus(float distance) throws IOException {
++        // This header is only sent to the MandaLens camera client.
++        if (sendFrameMeta) {
++            headerBuffer.clear();
++            headerBuffer.putLong(0x7000000000000000L);
++            headerBuffer.putFloat(distance);
              headerBuffer.flip();
+             IO.writeFully(fd, headerBuffer);
+         }
 --- a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
 +++ b/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
 @@ -143,7 +143,8 @@
@@ -66,9 +79,29 @@
  
                              // If a reset is requested during encode(), it will interrupt the encoding by an EOS
                              encode(mediaCodec, streamer);
+@@ -264,4 +265,10 @@
+                         // If this is not a config packet, then it contains a frame
+                         firstFrameSent = true;
+                         consecutiveErrors = 0;
++                        if (capture instanceof CameraCapture) {
++                            CameraCapture camera = (CameraCapture) capture;
++                            if ((camera.getMandaLensFocusFlags() & 2) != 0) {
++                                streamer.writeMandaLensFocus(camera.getMandaLensFocusDistance());
++                            }
++                        }
+                     }
 --- a/server/src/main/java/com/genymobile/scrcpy/video/CameraCapture.java
 +++ b/server/src/main/java/com/genymobile/scrcpy/video/CameraCapture.java
-@@ -35,6 +35,7 @@
+@@ -25,6 +25,8 @@
+ import android.hardware.camera2.CameraManager;
+ import android.hardware.camera2.CaptureFailure;
+ import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.TotalCaptureResult;
+ import android.hardware.camera2.params.OutputConfiguration;
+ import android.hardware.camera2.params.SessionConfiguration;
+ import android.hardware.camera2.params.StreamConfigurationMap;
+@@ -35,6 +37,7 @@
  import android.view.Surface;
  
  import java.io.IOException;
@@ -76,12 +109,13 @@
  import java.util.Arrays;
  import java.util.Collections;
  import java.util.List;
-@@ -67,6 +68,12 @@
+@@ -67,6 +70,13 @@
      private final float angle;
      private final boolean initialTorch;
      private float zoom;
 +    private InputStream mandalensFocusInput;
 +    private float minimumFocusDistance;
++    private volatile float mandalensFocusDistance = Float.NaN;
 +
 +    // Updated on the camera handler, like the repeating request.
 +    private int mandalensFocusValue = 255;
@@ -89,7 +123,7 @@
  
      private VideoConstraints videoConstraints;
  
-@@ -122,6 +129,9 @@
+@@ -122,6 +132,9 @@
  
              Ln.i("Using camera '" + cameraId + "'");
              cameraDevice = openCamera(cameraId);
@@ -99,7 +133,7 @@
          } catch (CameraAccessException | InterruptedException e) {
              throw new IOException(e);
          }
-@@ -327,6 +337,10 @@
+@@ -327,6 +340,10 @@
                          requestBuilder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
                      }
  
@@ -110,7 +144,21 @@
                      CaptureRequest request = requestBuilder.build();
                      setRepeatingRequest(session, request);
                      currentSession = session;
-@@ -533,6 +547,75 @@
+@@ -460,4 +477,13 @@
+             @Override
++            public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
++                if (minimumFocusDistance > 0 && session == currentSession && mandalensFocusValue == 255
++                        && java.util.Objects.equals(automaticFocusMode, request.get(CaptureRequest.CONTROL_AF_MODE))) {
++                    Float distance = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
++                    mandalensFocusDistance = distance != null && Float.isFinite(distance) && distance >= 0 ? distance : Float.NaN;
++                }
++            }
++
++            @Override
+             public void onCaptureFailed(CameraCaptureSession session, CaptureRequest request, CaptureFailure failure) {
+                 Ln.w("Camera capture failed: frame " + failure.getFrameNumber());
+             }
+@@ -533,6 +559,80 @@
          return zoomRange.clamp(value);
      }
  
@@ -121,6 +169,10 @@
 +    public int getMandaLensFocusFlags() {
 +        // Low bits of the scrcpy session flags, enabled only for the MandaLens client.
 +        return mandalensFocusInput == null ? 0 : 4 | (minimumFocusDistance > 0 ? 2 : 0);
++    }
++
++    public float getMandaLensFocusDistance() {
++        return mandalensFocusDistance;
 +    }
 +
 +    private void configureMandaLensFocus() {
@@ -163,6 +215,7 @@
 +            return;
 +        }
 +        mandalensFocusValue = value;
++        mandalensFocusDistance = Float.NaN;
 +        if (currentSession != null && requestBuilder != null) {
 +            try {
 +                applyMandaLensFocus();

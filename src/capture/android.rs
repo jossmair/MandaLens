@@ -21,6 +21,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(12);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(8);
 const CONFIG: u64 = 1 << 62;
 const KEY: u64 = 1 << 61;
+const FOCUS_REPORT: u64 = 0x7000_0000_0000_0000;
 const FOCUS_EXTENSION: u64 = 4 << 32;
 const FOCUS_SUPPORTED: u64 = 2 << 32;
 const AUTO_FOCUS: u8 = 255;
@@ -61,10 +62,18 @@ pub enum FocusAvailability {
     Available,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PhotoFocus {
+    Auto,
+    Manual(u8),
+    Distance(f32),
+}
+
 pub struct FocusControl {
     availability: AtomicU8,
     requested: AtomicU8,
     serial: Mutex<Option<String>>,
+    measured: Mutex<Option<(f32, Instant)>>,
 }
 
 impl FocusControl {
@@ -73,6 +82,7 @@ impl FocusControl {
             availability: AtomicU8::new(FocusAvailability::Waiting as u8),
             requested: AtomicU8::new(AUTO_FOCUS),
             serial: Mutex::new(None),
+            measured: Mutex::new(None),
         };
         control.request(options);
         control
@@ -90,6 +100,21 @@ impl FocusControl {
 
     pub fn serial(&self) -> Option<String> {
         self.serial.lock().ok()?.clone()
+    }
+
+    pub fn photo_focus(&self, options: Options) -> PhotoFocus {
+        if self.availability() == FocusAvailability::Available {
+            if !options.autofocus {
+                return PhotoFocus::Manual(options.focus.min(100));
+            }
+            if let Some((distance, recorded)) = self.measured.lock().ok().and_then(|sample| *sample)
+            {
+                if recorded.elapsed() <= Duration::from_secs(1) {
+                    return PhotoFocus::Distance(distance);
+                }
+            }
+        }
+        PhotoFocus::Auto
     }
 
     pub fn request(&self, options: Options) {
@@ -279,7 +304,12 @@ impl Adb {
 
 const MAX_PHOTO_BYTES: u64 = 48 * 1024 * 1024;
 
-pub fn photo(options: Options, serial: String, stop: &AtomicBool) -> Result<RgbaImage, String> {
+pub fn photo(
+    options: Options,
+    focus: PhotoFocus,
+    serial: String,
+    stop: &AtomicBool,
+) -> Result<RgbaImage, String> {
     let adb = Adb {
         folder: tools_folder()?,
         serial: Some(serial),
@@ -308,12 +338,11 @@ pub fn photo(options: Options, serial: String, stop: &AtomicBool) -> Result<Rgba
         Facing::Front => "front",
         Facing::Back => "back",
     };
-    let focus = if options.autofocus {
-        -1
-    } else {
-        i32::from(options.focus.min(100))
-    }
-    .to_string();
+    let focus = match focus {
+        PhotoFocus::Auto => "-1".into(),
+        PhotoFocus::Manual(value) => value.to_string(),
+        PhotoFocus::Distance(value) => format!("distance:{value}"),
+    };
     let photo = connection.photo.as_deref().unwrap();
     let shot = connection.adb.run_with_timeout(
         &[
@@ -594,6 +623,7 @@ impl Connection {
 
 enum Header {
     Session(u32, u32, FocusAvailability),
+    Focus(Option<f32>),
     Packet {
         size: usize,
         config: bool,
@@ -620,6 +650,11 @@ fn header(bytes: [u8; 12]) -> Result<Header, String> {
                 FocusAvailability::Unsupported
             };
         Ok(Header::Session(w, last, capability))
+    } else if flags == FOCUS_REPORT {
+        let distance = f32::from_bits(last);
+        Ok(Header::Focus(
+            (distance.is_finite() && distance >= 0.0).then_some(distance),
+        ))
     } else if last == 0 || last as usize > MAX_PACKET {
         Err("Paquet vidéo Android hors limites.".into())
     } else {
@@ -658,6 +693,7 @@ fn video(
     mut read_exact: impl FnMut(&mut [u8]) -> io::Result<()>,
     fps: u32,
     mut report_focus: impl FnMut(FocusAvailability),
+    mut report_distance: impl FnMut(Option<f32>),
     mut frame: impl FnMut(RgbaImage),
 ) -> Result<(), String> {
     let missing = |_| "Le flux vidéo Android a été interrompu.".to_owned();
@@ -675,12 +711,14 @@ fn video(
         match header(bytes)? {
             Header::Session(w, h, focus) => {
                 report_focus(focus);
+                report_distance(None);
                 decoder = Some(
                     Decoder::new(w, h, fps)
                         .map_err(|error| format!("Décodeur vidéo Windows · {error}"))?,
                 );
                 config_bytes.clear();
             }
+            Header::Focus(distance) => report_distance(distance),
             Header::Packet {
                 size,
                 config,
@@ -729,6 +767,11 @@ pub fn stream(
         },
         options.fps.clamp(10, 60),
         |availability| focus.availability.store(availability as u8, Relaxed),
+        |distance| {
+            if let Ok(mut sample) = focus.measured.lock() {
+                *sample = distance.map(|value| (value, Instant::now()));
+            }
+        },
         frame,
     );
     let _ = socket.shutdown(Shutdown::Both);
@@ -746,6 +789,37 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_keeps_manual_focus_and_only_recent_automatic_readings() {
+        let auto = Options::default();
+        let control = FocusControl::new(auto);
+        control
+            .availability
+            .store(FocusAvailability::Available as u8, Relaxed);
+        assert_eq!(control.photo_focus(auto), PhotoFocus::Auto);
+
+        let mut packet = [0; 12];
+        packet[..8].copy_from_slice(&FOCUS_REPORT.to_be_bytes());
+        packet[8..].copy_from_slice(&2.25_f32.to_be_bytes());
+        let Header::Focus(Some(distance)) = header(packet).unwrap() else {
+            panic!("The focus report was mistaken for a video frame");
+        };
+        *control.measured.lock().unwrap() = Some((distance, Instant::now()));
+        assert_eq!(control.photo_focus(auto), PhotoFocus::Distance(2.25));
+        let manual = Options {
+            autofocus: false,
+            focus: 60,
+            ..auto
+        };
+        assert_eq!(control.photo_focus(manual), PhotoFocus::Manual(60));
+        *control.measured.lock().unwrap() =
+            Some((distance, Instant::now() - Duration::from_secs(2)));
+        assert_eq!(control.photo_focus(auto), PhotoFocus::Auto);
+
+        packet[8..].copy_from_slice(&f32::NAN.to_be_bytes());
+        assert!(matches!(header(packet).unwrap(), Header::Focus(None)));
+    }
 
     #[test]
     fn decodes_phone_jpeg_at_its_sensor_dimensions() {
@@ -783,7 +857,10 @@ mod tests {
                 }
             }
             size = frame.dimensions();
-            if begun.elapsed() >= Duration::from_secs(2) {
+            let elapsed = begun.elapsed();
+            if (count >= 30 && elapsed >= Duration::from_secs(2))
+                || elapsed >= Duration::from_secs(6)
+            {
                 println!(
                     "USB scrcpy · {} × {} · {:.1} i/s · {count} trames",
                     size.0,
@@ -803,7 +880,9 @@ mod tests {
         );
         stop.store(false, Relaxed);
         let started = Instant::now();
-        let still = photo(options, focus.serial().unwrap(), &stop).unwrap();
+        let photo_focus = focus.photo_focus(options);
+        println!("Mise au point reprise du direct : {photo_focus:?}");
+        let still = photo(options, photo_focus, focus.serial().unwrap(), &stop).unwrap();
         println!(
             "Photo JPEG Camera2 · {} × {} · {:.1} s",
             still.width(),
@@ -811,6 +890,16 @@ mod tests {
             started.elapsed().as_secs_f64()
         );
         assert!(!still.is_empty());
+        if focus.availability() == FocusAvailability::Available {
+            let still = photo(
+                options,
+                PhotoFocus::Manual(40),
+                focus.serial().unwrap(),
+                &stop,
+            )
+            .unwrap();
+            assert!(!still.is_empty());
+        }
     }
 
     #[test]
@@ -821,6 +910,7 @@ mod tests {
             |bytes| input.read_exact(bytes),
             30,
             |focus| assert!(focus == FocusAvailability::Unsupported),
+            |distance| assert!(distance.is_none()),
             |frame| {
                 let (width, height) = frame.dimensions();
                 assert_eq!(frame[(20, height - 1)].0, [255, 255, 255, 255]);
