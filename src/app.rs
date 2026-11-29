@@ -136,59 +136,150 @@ fn migrate_quality_profile(config: &mut Config) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrozenTool {
     Polish,
+    Paper,
+    Shadows,
+    Contrast,
     Deblur,
     Denoise,
+    Straighten,
     Flatten,
+    Angle,
     Upscale,
+    Grayscale,
+    Reset,
 }
 
 impl FrozenTool {
     fn model(self) -> crate::restoration::Model {
         use crate::restoration::Model;
         match self {
-            Self::Polish => Model::Aucun,
             Self::Deblur => Model::HurrDeblur,
             Self::Denoise => Model::DocumentDenoise,
             Self::Flatten => Model::UvDoc,
             Self::Upscale => Model::Span,
+            _ => Model::Aucun,
         }
     }
 
     fn apply(self, settings: &mut Settings) {
-        if self == Self::Polish {
-            return;
-        }
-        settings.engine_mode = crate::engine::Mode::Manuel;
-        if self == Self::Upscale {
-            settings.neural_model = crate::sr::Model::Span;
-            settings.neural = false;
-            settings.threshold = Threshold::Aucun;
-            settings.output_height = 0;
-            settings.upscale = 1.0;
-        } else {
-            settings.restoration = self.model();
+        match self {
+            Self::Paper => {
+                settings.student_paper = true;
+                settings.classic_paper = false;
+                settings.auto_document = false;
+                settings.paper_style = 3;
+                settings.grid_strength = settings.grid_strength.max(14);
+            }
+            Self::Shadows => {
+                settings.student_paper = false;
+                settings.natural_paper = true;
+                settings.shadows = settings.shadows.max(0.42);
+            }
+            Self::Contrast => {
+                settings.contrast = settings.contrast.max(1.14);
+                settings.highlight_recovery = settings.highlight_recovery.max(0.27);
+            }
+            Self::Grayscale => settings.grayscale = true,
+            Self::Upscale => {
+                settings.engine_mode = crate::engine::Mode::Manuel;
+                settings.neural_model = crate::sr::Model::Span;
+                settings.neural = false;
+                settings.threshold = Threshold::Aucun;
+                settings.output_height = 0;
+                settings.upscale = 1.0;
+            }
+            Self::Deblur | Self::Denoise | Self::Flatten => {
+                settings.engine_mode = crate::engine::Mode::Manuel;
+                settings.restoration = self.model();
+            }
+            Self::Polish | Self::Straighten | Self::Angle | Self::Reset => {}
         }
     }
 }
 
-const FROZEN_TOOLS: [(FrozenTool, Icon, &str); 5] = [
-    (FrozenTool::Polish, Icon::Engine, "Éclaircir et affiner"),
-    (
-        FrozenTool::Deblur,
-        Icon::Fusion,
-        "Déflouter les traits · IA",
-    ),
-    (
-        FrozenTool::Denoise,
-        Icon::ImageSettings,
-        "Nettoyer le bruit du papier · IA",
-    ),
-    (
-        FrozenTool::Flatten,
-        Icon::Crop,
-        "Aplatir une page courbée · IA",
-    ),
-    (FrozenTool::Upscale, Icon::Resolution, "Agrandir ×2 · IA"),
+#[derive(Default, PartialEq)]
+struct FrozenEdits {
+    tool: Option<FrozenTool>,
+    editor: Option<FrozenTool>,
+    angle: Option<u16>,
+    corners: Option<crate::perspective::Corners>,
+    corner_draft: Option<crate::perspective::Corners>,
+}
+
+impl FrozenEdits {
+    fn apply(&self, settings: &mut Settings) {
+        if let Some(tool) = self.tool {
+            tool.apply(settings);
+        }
+        if let Some(corners) = self.corners {
+            settings.perspective = true;
+            settings.corners = corners;
+        }
+        if let Some(angle) = self.angle {
+            settings.set_rotation_angle(angle);
+        }
+    }
+}
+
+const FROZEN_TOOLS: [[(FrozenTool, Icon, &str); 4]; 3] = [
+    [
+        (
+            FrozenTool::Polish,
+            Icon::FrozenPolish,
+            "Éclaircir et affiner",
+        ),
+        (FrozenTool::Paper, Icon::FrozenPaper, "Blanchir le papier"),
+        (
+            FrozenTool::Shadows,
+            Icon::FrozenShadows,
+            "Atténuer les ombres",
+        ),
+        (
+            FrozenTool::Contrast,
+            Icon::FrozenContrast,
+            "Relever le contraste",
+        ),
+    ],
+    [
+        (
+            FrozenTool::Straighten,
+            Icon::FrozenStraighten,
+            "Redresser et recadrer la feuille",
+        ),
+        (
+            FrozenTool::Flatten,
+            Icon::FrozenFlatten,
+            "Aplatir une page courbée · IA",
+        ),
+        (
+            FrozenTool::Angle,
+            Icon::FrozenAngle,
+            "Tourner au degré près",
+        ),
+        (FrozenTool::Upscale, Icon::FrozenUpscale, "Agrandir ×2 · IA"),
+    ],
+    [
+        (
+            FrozenTool::Deblur,
+            Icon::FrozenDeblur,
+            "Déflouter les traits · IA",
+        ),
+        (
+            FrozenTool::Denoise,
+            Icon::FrozenDenoise,
+            "Nettoyer le bruit du papier · IA",
+        ),
+        (
+            FrozenTool::Grayscale,
+            Icon::FrozenGrayscale,
+            "Passer en niveaux de gris",
+        ),
+        (
+            FrozenTool::Reset,
+            Icon::FrozenReset,
+            "Annuler les retouches de l’image figée",
+        ),
+    ],
 ];
 
 enum Discovery {
@@ -277,7 +368,7 @@ pub struct App {
     after: Option<TextureHandle>,
     pending: bool,
     frozen: bool,
-    frozen_tool: Option<FrozenTool>,
+    frozen_edits: FrozenEdits,
     test: Option<PathBuf>,
     split: f32,
     fullscreen: bool,
@@ -719,7 +810,7 @@ impl App {
             after: None,
             pending: false,
             frozen: false,
-            frozen_tool: None,
+            frozen_edits: FrozenEdits::default(),
             test: None,
             split: 0.5,
             fullscreen: opts.fullscreen,
@@ -888,7 +979,7 @@ impl App {
                     self.samples.push(Arc::clone(&result.original));
                 }
                 if self.frozen {
-                    if let Some(tool) = self.frozen_tool {
+                    if let Some(tool) = self.frozen_edits.tool {
                         self.notice = if tool == FrozenTool::Polish {
                             "Image figée améliorée".into()
                         } else {
@@ -1008,10 +1099,10 @@ impl App {
                     .held
                     .as_ref()
                     .filter(|(image, _)| image.dimensions() == source.dimensions());
-                let frozen_tool = self.frozen.then_some(self.frozen_tool).flatten();
+                let frozen_tool = self.frozen.then_some(self.frozen_edits.tool).flatten();
                 let mut filters = self.cfg.filters.clone();
-                if let Some(tool) = frozen_tool {
-                    tool.apply(&mut filters);
+                if self.frozen {
+                    self.frozen_edits.apply(&mut filters);
                 }
                 let work = Work {
                     generation: self.generation,
@@ -1070,7 +1161,7 @@ impl App {
         self.generation = self.generation.wrapping_add(1);
         self.samples.clear();
         self.held = None;
-        self.frozen_tool = None;
+        self.frozen_edits = FrozenEdits::default();
         self.cfg.comparison = Comparison::Amelioree;
         if self.wanted && !self.frozen {
             self.burst = Some(crate::ultra::Burst::new(target, Instant::now()));
@@ -1120,7 +1211,7 @@ impl App {
     }
 
     fn reset_source(&mut self) {
-        self.frozen_tool = None;
+        self.frozen_edits = FrozenEdits::default();
         self.clear_selection();
         self.burst = None;
         self.held = None;
@@ -1225,7 +1316,7 @@ impl App {
             self.frozen = !self.frozen;
             if !self.frozen {
                 self.return_text_document();
-                if self.frozen_tool.take().is_some() {
+                if std::mem::take(&mut self.frozen_edits) != FrozenEdits::default() {
                     self.generation = self.generation.wrapping_add(1);
                     self.pending = !self.wanted;
                     self.notice.clear();
@@ -1524,6 +1615,10 @@ impl App {
                         };
                         if icons::chevron(ui, angle, label).clicked() {
                             self.cfg.rail_collapsed = !collapsed;
+                            if !collapsed {
+                                self.frozen_edits.editor = None;
+                                self.frozen_edits.corner_draft = None;
+                            }
                         }
                         ui.spacing_mut().item_spacing.y = 3.0;
                         let max_height = (ui.available_height() - 126.0).max(24.0);
@@ -1651,14 +1746,14 @@ impl App {
 
         let bounds = ctx.available_rect();
         let left = anchor.right() + 9.0;
-        let height = 216.0_f32.min((bounds.height() - 10.0).max(1.0));
+        let height = 285.0_f32.min((bounds.height() - 10.0).max(1.0));
         let top = anchor
             .top()
             .min(bounds.bottom() - height - 5.0)
             .max(bounds.top());
-        egui::Area::new(id)
+        let rail = egui::Area::new(id)
             .order(egui::Order::Foreground)
-            .fixed_pos(Pos2::new(left - 44.0 * (1.0 - progress), top))
+            .fixed_pos(Pos2::new(left - 88.0 * (1.0 - progress), top))
             .interactable(visible)
             .show(ctx, |ui| {
                 ui.set_clip_rect(
@@ -1667,33 +1762,189 @@ impl App {
                 );
                 ui.set_opacity(progress);
                 chrome(ctx, 5, 5).corner_radius(15).show(ui, |ui| {
-                    ui.set_max_width(40.0);
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.set_max_width(91.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
                     egui::ScrollArea::vertical()
                         .max_height((height - 10.0).max(1.0))
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
                         .show(ui, |ui| {
-                            ui.set_min_width(39.0);
-                            for (tool, icon, label) in FROZEN_TOOLS {
-                                let installed =
-                                    tool == FrozenTool::Polish || tool.model().installed();
-                                let selected = self.frozen_tool == Some(tool);
-                                if icons::button(ui, icon, label, visible && installed, selected)
-                                    .clicked()
-                                {
-                                    self.frozen_tool = (!selected).then_some(tool);
-                                    self.return_text_document();
-                                    self.cfg.comparison = Comparison::Amelioree;
-                                    self.generation = self.generation.wrapping_add(1);
-                                    self.pending = self.last.is_some();
-                                    self.notice = if selected {
-                                        "Retour à l’image figée".into()
-                                    } else {
-                                        format!("{label} · calcul en cours…")
-                                    };
+                            for (index, group) in FROZEN_TOOLS.iter().enumerate() {
+                                if index > 0 {
+                                    ui.separator();
+                                }
+                                for row in group.as_chunks::<2>().0 {
+                                    ui.horizontal(|ui| {
+                                        for &(tool, icon, label) in row {
+                                            let model = tool.model();
+                                            let installed = model
+                                                == crate::restoration::Model::Aucun
+                                                || model.installed();
+                                            let selected = self.frozen_edits.tool == Some(tool)
+                                                || self.frozen_edits.editor == Some(tool)
+                                                || (tool == FrozenTool::Straighten
+                                                    && self.frozen_edits.corners.is_some())
+                                                || (tool == FrozenTool::Angle
+                                                    && self.frozen_edits.angle.is_some());
+                                            if icons::button(
+                                                ui,
+                                                icon,
+                                                label,
+                                                visible && installed,
+                                                selected,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.select_frozen_tool(tool, label);
+                                            }
+                                        }
+                                    });
                                 }
                             }
                         });
+                });
+            });
+        if visible {
+            if let Some(editor) = self.frozen_edits.editor {
+                let origin = Pos2::new(rail.response.rect.right() + 7.0, top);
+                self.frozen_editor(ctx, editor, origin);
+            }
+        }
+    }
+
+    fn select_frozen_tool(&mut self, tool: FrozenTool, label: &str) {
+        self.return_text_document();
+        self.frozen_edits.corner_draft = None;
+        let old_editor = self.frozen_edits.editor.take();
+        match tool {
+            FrozenTool::Reset => {
+                self.frozen_edits = FrozenEdits::default();
+                self.render_frozen("Retouches annulées");
+            }
+            FrozenTool::Straighten | FrozenTool::Angle => {
+                if old_editor == Some(tool) {
+                    return;
+                }
+                self.frozen_edits.editor = Some(tool);
+                if tool == FrozenTool::Straighten && self.frozen_edits.corners.is_none() {
+                    self.detect_frozen_page();
+                }
+            }
+            _ => {
+                let active = self.frozen_edits.tool != Some(tool);
+                self.frozen_edits.tool = active.then_some(tool);
+                if active {
+                    self.render_frozen(&format!("{label} · calcul en cours…"));
+                } else {
+                    self.render_frozen("Effet retiré");
+                }
+            }
+        }
+    }
+
+    fn render_frozen(&mut self, notice: &str) {
+        self.clear_selection();
+        self.cfg.comparison = Comparison::Amelioree;
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = self.last.is_some();
+        self.notice = notice.into();
+    }
+
+    fn detect_frozen_page(&mut self) {
+        self.frozen_edits.corner_draft = None;
+        if let Some(corners) = self
+            .last
+            .as_ref()
+            .and_then(|(frame, _)| crate::perspective::detect(frame))
+        {
+            self.frozen_edits.corners = Some(corners);
+            self.render_frozen("Feuille redressée");
+        } else {
+            self.frozen_edits.corner_draft = Some(
+                self.frozen_edits
+                    .corners
+                    .unwrap_or(crate::perspective::FRAME),
+            );
+            self.notice = "Glisse les poignées sur les coins de la feuille".into();
+        }
+    }
+
+    fn frozen_editor(&mut self, ctx: &Context, tool: FrozenTool, origin: Pos2) {
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("reglage-image-figee"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(
+                origin.x.min(screen.right() - 212.0).max(screen.left()),
+                origin.y.min(screen.bottom() - 220.0).max(screen.top()),
+            ))
+            .show(ctx, |ui| {
+                chrome(ctx, 12, 10).corner_radius(15).show(ui, |ui| {
+                    ui.set_width(178.0);
+                    if tool == FrozenTool::Angle {
+                        control_label(ui, Icon::FrozenAngle, "Inclinaison");
+                        let initial = self
+                            .frozen_edits
+                            .angle
+                            .unwrap_or_else(|| self.cfg.filters.rotation_angle());
+                        let mut angle = initial;
+                        rotation_dial(ui, &mut angle);
+                        if angle != initial {
+                            self.frozen_edits.angle = Some(angle);
+                            self.render_frozen("");
+                        }
+                        if tool_row(ui, Icon::FrozenAngle, "Tourner de 90°", true, false).clicked()
+                        {
+                            self.frozen_edits.angle = Some((angle + 90) % 360);
+                            self.render_frozen("");
+                        }
+                    } else {
+                        control_label(ui, Icon::FrozenStraighten, "Redresser la feuille");
+                        if let Some(corners) = self.frozen_edits.corner_draft {
+                            ui.label("Glisse les quatre coins sur les bords de la feuille.");
+                            let apply =
+                                icons::named_button(ui, Icon::FrozenStraighten, "Appliquer");
+                            if ui
+                                .add_enabled(crate::perspective::valid(corners), apply)
+                                .clicked()
+                            {
+                                self.frozen_edits.corners = Some(corners);
+                                self.frozen_edits.corner_draft = None;
+                                self.render_frozen("Feuille redressée");
+                            }
+                            if ui.button("Annuler l’ajustement").clicked() {
+                                self.frozen_edits.corner_draft = None;
+                            }
+                        } else {
+                            if tool_row(ui, Icon::FrozenPolish, "Détecter les coins", true, false)
+                                .clicked()
+                            {
+                                self.detect_frozen_page();
+                            }
+                            if tool_row(
+                                ui,
+                                Icon::FrozenStraighten,
+                                "Ajuster les coins",
+                                true,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.frozen_edits.corner_draft = Some(
+                                    self.frozen_edits
+                                        .corners
+                                        .unwrap_or(crate::perspective::FRAME),
+                                );
+                            }
+                        }
+                    }
+                    if self.frozen_edits.angle.is_some()
+                        && tool == FrozenTool::Angle
+                        && ui.button("Reprendre l’angle d’origine").clicked()
+                    {
+                        self.frozen_edits.angle = None;
+                        self.render_frozen("");
+                    }
                 });
             });
     }
@@ -1946,7 +2197,7 @@ impl App {
                 self.burst = None;
                 self.generation = self.generation.wrapping_add(1);
                 change_quality_profile(&mut self.cfg, id);
-                self.frozen_tool = None;
+                self.frozen_edits = FrozenEdits::default();
                 match self.cfg.profile.as_str() {
                     "hd-ultra" => self.start_ultra_capture(),
                     "original" => {
@@ -3082,7 +3333,7 @@ impl App {
             self.burst = None;
             self.samples.clear();
             self.frozen = false;
-            self.frozen_tool = None;
+            self.frozen_edits = FrozenEdits::default();
             self.generation = self.generation.wrapping_add(1);
             self.pending = false;
             self.rate_sample = (Instant::now(), 0, self.presented);
@@ -3282,7 +3533,7 @@ impl App {
                 .map_or_else(String::new, Mode::label);
             if self.wanted && !self.using_phone {
                 self.frozen = false;
-                self.frozen_tool = None;
+                self.frozen_edits = FrozenEdits::default();
                 self.clear_selection();
                 if let Some(worker) = &self.capture {
                     worker.stop();
@@ -3679,6 +3930,14 @@ impl App {
                     );
                 };
                 let area = area.shrink(if self.cfg.toolbar_collapsed { 0.0 } else { 7.0 });
+                if self.frozen {
+                    if let Some(corners) = &mut self.frozen_edits.corner_draft {
+                        let rect = projection::fit(area, before.size_vec2());
+                        paint(ui, &before, rect);
+                        draw_document_handles(ui, rect, corners);
+                        return;
+                    }
+                }
                 let target = if comparison == Comparison::Juxtaposee {
                     let left = Rect::from_min_max(
                         area.min,
@@ -3898,6 +4157,8 @@ impl eframe::App for App {
         let old_engine = self.cfg.engine;
         if !self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.pane = None;
+            self.frozen_edits.editor = None;
+            self.frozen_edits.corner_draft = None;
             self.selecting = false;
             self.selecting_text = false;
             self.selection_start = None;
@@ -4486,6 +4747,39 @@ fn choices<T: Copy + PartialEq, const N: usize>(
         });
 }
 
+fn draw_document_handles(ui: &egui::Ui, image: Rect, corners: &mut crate::perspective::Corners) {
+    let to_position = |[x, y]: [f32; 2]| image.min + egui::vec2(x, y) * image.size();
+    for index in 0..corners.len() {
+        let target = Rect::from_center_size(to_position(corners[index]), egui::Vec2::splat(28.0));
+        let drag = ui
+            .interact(
+                target,
+                ui.id().with(("coin-feuille", index)),
+                egui::Sense::drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::Grab);
+        if let Some(point) = drag.interact_pointer_pos().filter(|_| drag.dragged()) {
+            let point = (point - image.min) / image.size();
+            let mut moved = *corners;
+            moved[index] = [point.x.clamp(0.0, 1.0), point.y.clamp(0.0, 1.0)];
+            if crate::perspective::valid(moved) {
+                *corners = moved;
+            }
+        }
+    }
+    let points = corners.map(to_position);
+    ui.painter().add(egui::Shape::closed_line(
+        points.to_vec(),
+        egui::Stroke::new(2.0_f32, icons::ACCENT),
+    ));
+    for point in points {
+        ui.painter()
+            .circle_filled(point, 7.0, Color32::from_rgb(8, 26, 41));
+        ui.painter()
+            .circle_stroke(point, 7.0, egui::Stroke::new(2.0_f32, icons::ACCENT));
+    }
+}
+
 fn copy_to_clipboard(
     clipboard: &mut Option<arboard::Clipboard>,
     image: &RgbaImage,
@@ -4987,6 +5281,28 @@ mod layout_tests {
         FrozenTool::Deblur.apply(&mut frozen);
         assert_eq!(frozen.restoration, crate::restoration::Model::HurrDeblur);
         assert_eq!(settings.restoration, crate::restoration::Model::Aucun);
+    }
+
+    #[test]
+    fn frozen_edits_combine_the_page_geometry_with_a_finishing_tool() {
+        let mut filters = Settings::default();
+        let corners = [[0.1, 0.1], [0.85, 0.15], [0.9, 0.9], [0.06, 0.8]];
+        let edits = FrozenEdits {
+            tool: Some(FrozenTool::Grayscale),
+            angle: Some(11),
+            corners: Some(corners),
+            ..FrozenEdits::default()
+        };
+        edits.apply(&mut filters);
+        assert!(filters.grayscale && filters.perspective);
+        assert_eq!(filters.corners, corners);
+        assert_eq!(filters.rotation_angle(), 11);
+        let frame = RgbaImage::from_pixel(140, 96, image::Rgba([72, 181, 240, 255]));
+        let output = pipeline::Pipeline::default().process(&frame, &filters);
+        assert_ne!(frame.dimensions(), output.dimensions());
+        let pixel = output[(output.width() / 2, output.height() / 2)];
+        assert_eq!(pixel[0], pixel[1]);
+        assert_eq!(pixel[1], pixel[2]);
     }
 
     #[test]

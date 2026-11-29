@@ -11,9 +11,9 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 &nbsp;·&nbsp; <a href="#compiler-depuis-les-sources">Code et compilation</a>
 </p>
 
-![MandaLens 0.17.1 avec une feuille figée, la palette IA à droite de Pause et les cinq modes A.I.](docs/media/mandalens-outils-figes.png)
+![MandaLens 0.17.2 avec la palette de douze commandes à droite de Pause.](docs/media/mandalens-palette-0172.png)
 
-<sub>La palette de l’image figée s’ouvre à droite de Pause. La loupe et le cache sont directement accessibles dans la barre principale.</sub>
+<sub>Une palette à trois groupes donne accès à la lumière, à la géométrie et à la finition de l’image figée.</sub>
 
 ### De la caméra au tableau
 
@@ -26,7 +26,9 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 | Occuper tout l’écran | **F11** affiche l’image et ses annotations en plein écran. **Échap** revient à l’interface. |
 
 <details>
-<summary>Voir la comparaison et le plein écran</summary>
+<summary>Voir le redressement, la comparaison et le plein écran</summary>
+
+![Les quatre poignées du redressement manuel encadrent la feuille.](docs/media/mandalens-redressement-0172.png)
 
 ![Rendu Direct net comparé à la feuille d’origine, capture MandaLens 0.16.5.](docs/media/mandalens-interface.png)
 
@@ -43,7 +45,7 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 
 La barre de gauche donne accès à la **Loupe pédagogique** et au **Cache progressif**. **F10** ouvre aussi le cache. Faites glisser la poignée vers le bas pour dévoiler la correction.
 
-**Espace** fige l’image. La palette qui se déploie à droite de Pause permet d’éclaircir, de déflouter, de réduire le bruit, d’aplatir la page ou de l’agrandir.
+**Espace** fige l’image. Dans la palette à droite de Pause, **Redresser la feuille** propose un cadrage automatique ou un réglage par quatre poignées. **Inclinaison** tourne l’image au degré près ou de 90°. Le cadrage et la rotation peuvent accompagner un filtre de lumière ou de finition.
 
 [Voir les mesures et les limites des traitements sur 237 documents](docs/essais-documents-0.17.md).
 

@@ -1,5 +1,12 @@
 # Journal des modifications
 
+## 0.17.2
+
+- Douze nouvelles icônes regroupent les retouches de l’image figée.
+- Le redressement détecte les quatre coins de la feuille et permet de les déplacer sur l’image.
+- Le réglage d’inclinaison fonctionne au degré près ou par quarts de tour.
+- Les réglages de géométrie peuvent être combinés avec un filtre de lumière ou de finition, puis annulés en un clic.
+
 ## 0.17.1
 
 - Cahier HD reprend le blanchiment et le renforcement des carreaux du mode classique.

@@ -37,6 +37,18 @@ pub enum Icon {
     Fullscreen,
     Loupe,
     Reveal,
+    FrozenPolish,
+    FrozenPaper,
+    FrozenShadows,
+    FrozenContrast,
+    FrozenDeblur,
+    FrozenDenoise,
+    FrozenStraighten,
+    FrozenFlatten,
+    FrozenAngle,
+    FrozenUpscale,
+    FrozenGrayscale,
+    FrozenReset,
 }
 
 fn mark() -> &'static Option<RgbaImage> {
@@ -87,6 +99,7 @@ fn load_texture(ui: &Ui, name: impl Into<String>, pixels: &RgbaImage) -> Texture
 fn texture(ui: &Ui, icon: Icon) -> Option<TextureHandle> {
     static ATLAS: OnceLock<Option<RgbaImage>> = OnceLock::new();
     static USB_ATLAS: OnceLock<Option<RgbaImage>> = OnceLock::new();
+    static FROZEN_ATLAS: OnceLock<Option<RgbaImage>> = OnceLock::new();
     static CLASS_ATLAS: OnceLock<Option<RgbaImage>> = OnceLock::new();
     static HEADER_ATLAS: OnceLock<Option<RgbaImage>> = OnceLock::new();
     let id = egui::Id::new(("mandalens-titane", icon));
@@ -115,6 +128,30 @@ fn texture(ui: &Ui, icon: Icon) -> Option<TextureHandle> {
             image::load_from_memory(include_bytes!("../assets/mandalens-telephone-acier.png"))
                 .ok()?
                 .into_rgba8()
+        }
+        Icon::FrozenPolish
+        | Icon::FrozenPaper
+        | Icon::FrozenShadows
+        | Icon::FrozenContrast
+        | Icon::FrozenDeblur
+        | Icon::FrozenDenoise
+        | Icon::FrozenStraighten
+        | Icon::FrozenFlatten
+        | Icon::FrozenAngle
+        | Icon::FrozenUpscale
+        | Icon::FrozenGrayscale
+        | Icon::FrozenReset => {
+            let atlas = FROZEN_ATLAS
+                .get_or_init(|| {
+                    image::load_from_memory(include_bytes!(
+                        "../assets/mandalens-outils-figes-v2.png"
+                    ))
+                    .ok()
+                    .map(image::DynamicImage::into_rgba8)
+                })
+                .as_ref()?;
+            let cell = index - Icon::FrozenPolish as u32;
+            imageops::crop_imm(atlas, cell % 4 * 80, cell / 4 * 80, 80, 80).to_image()
         }
         Icon::Loupe | Icon::Reveal => {
             let atlas = CLASS_ATLAS
