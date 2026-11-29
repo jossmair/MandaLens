@@ -1,5 +1,10 @@
 # Journal des modifications
 
+## 0.17.6
+
+- Le triangle démarre le flux et le nouveau symbole Power cyan l’arrête.
+- Une icône de smartphone vue de face ouvre le panneau Téléphone Android.
+
 ## 0.17.5
 
 - Agrandir une zone affiche le détail dès la fin de la sélection. Le bouton IA ×2 reste disponible ensuite.

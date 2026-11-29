@@ -124,10 +124,13 @@ fn texture(ui: &Ui, icon: Icon) -> Option<TextureHandle> {
             let index = index - Icon::AnglePlus as u32;
             imageops::crop_imm(atlas, (index % 3) * 80, (index / 3) * 80, 80, 80).to_image()
         }
-        Icon::Phone => {
-            image::load_from_memory(include_bytes!("../assets/mandalens-telephone-acier.png"))
-                .ok()?
-                .into_rgba8()
+        Icon::Stop | Icon::Phone => {
+            let bytes: &[u8] = if matches!(icon, Icon::Stop) {
+                include_bytes!("../assets/mandalens-arret-power.png")
+            } else {
+                include_bytes!("../assets/mandalens-telephone-bleu.png")
+            };
+            image::load_from_memory(bytes).ok()?.into_rgba8()
         }
         Icon::FrozenPolish
         | Icon::FrozenPaper

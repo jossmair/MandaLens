@@ -29,7 +29,7 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 <details>
 <summary>Voir le redressement, la comparaison et le plein écran</summary>
 
-![Deux boutons permettent de choisir la définition des photos Android.](docs/media/mandalens-android-0175.png)
+![Le bouton Power et la nouvelle icône du téléphone dans les commandes Android.](docs/media/mandalens-icones-0176.png)
 
 ![Les outils de l’image figée repliés, avec le chevron disponible.](docs/media/mandalens-palette-0174-repliee.png)
 
