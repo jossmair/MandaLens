@@ -1,13 +1,16 @@
 use super::h264::Decoder;
-use image::RgbaImage;
+use image::{ImageDecoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{self, Read, Write},
+    io::{self, Cursor, Read, Write},
     net::{Ipv4Addr, Shutdown, TcpStream},
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed},
+        Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -61,6 +64,7 @@ pub enum FocusAvailability {
 pub struct FocusControl {
     availability: AtomicU8,
     requested: AtomicU8,
+    serial: Mutex<Option<String>>,
 }
 
 impl FocusControl {
@@ -68,6 +72,7 @@ impl FocusControl {
         let control = Self {
             availability: AtomicU8::new(FocusAvailability::Waiting as u8),
             requested: AtomicU8::new(AUTO_FOCUS),
+            serial: Mutex::new(None),
         };
         control.request(options);
         control
@@ -81,6 +86,10 @@ impl FocusControl {
             }
             _ => FocusAvailability::Waiting,
         }
+    }
+
+    pub fn serial(&self) -> Option<String> {
+        self.serial.lock().ok()?.clone()
     }
 
     pub fn request(&self, options: Options) {
@@ -268,6 +277,142 @@ impl Adb {
     }
 }
 
+const MAX_PHOTO_BYTES: u64 = 48 * 1024 * 1024;
+
+pub fn photo(options: Options, serial: String, stop: &AtomicBool) -> Result<RgbaImage, String> {
+    let adb = Adb {
+        folder: tools_folder()?,
+        serial: Some(serial),
+    };
+    static NEXT_PHOTO: AtomicU32 = AtomicU32::new(0);
+    let remote = format!(
+        "/data/local/tmp/mandalens-photo-{:08x}-{:08x}.jar",
+        std::process::id(),
+        NEXT_PHOTO.fetch_add(1, Relaxed)
+    );
+    let server = adb.folder.join("scrcpy-server");
+    let path = server
+        .to_str()
+        .ok_or("Chemin du module Android illisible.")?;
+    let connection = Connection {
+        adb,
+        photo: Some(remote.replace(".jar", ".jpg")),
+        remote,
+        port: None,
+        process: None,
+    };
+    connection
+        .adb
+        .run(&["push", path, &connection.remote], stop)?;
+    let facing = match options.facing {
+        Facing::Front => "front",
+        Facing::Back => "back",
+    };
+    let focus = if options.autofocus {
+        -1
+    } else {
+        i32::from(options.focus.min(100))
+    }
+    .to_string();
+    let photo = connection.photo.as_deref().unwrap();
+    let shot = connection.adb.run_with_timeout(
+        &[
+            "shell",
+            "-T",
+            &format!("CLASSPATH={}", connection.remote),
+            "app_process",
+            "/",
+            "com.genymobile.scrcpy.MandaLensPhoto",
+            facing,
+            &focus,
+            photo,
+            ">/dev/null",
+            "2>/dev/null",
+        ],
+        stop,
+        Duration::from_secs(27),
+    );
+    if let Err(error) = shot {
+        return Err(if error.trim() == "ADB ·" {
+            "L’objectif du téléphone ne fournit pas de photo compatible.".into()
+        } else {
+            error
+        });
+    }
+    let mut process = connection
+        .adb
+        .command()
+        .args(["exec-out", "cat", photo])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Photo Android · {error}"))?;
+    let stdout = process.stdout.take().ok_or("Réception JPEG indisponible")?;
+    let stderr = process.stderr.take().ok_or("Journal JPEG indisponible")?;
+    let output = thread::scope(|scope| {
+        let read_jpeg = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.take(MAX_PHOTO_BYTES + 1).read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let read_errors = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.take(8192).read_to_end(&mut bytes).ok();
+            bytes
+        });
+        let start = Instant::now();
+        let status = loop {
+            if stop.load(Relaxed) || start.elapsed() > Duration::from_secs(12) {
+                let _ = process.kill();
+                let _ = process.wait();
+                return Err("Le transfert de la photo a dépassé le délai.".into());
+            }
+            match process.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(error) => {
+                    let _ = process.kill();
+                    let _ = process.wait();
+                    return Err(error.to_string());
+                }
+            }
+        };
+        let bytes = read_jpeg
+            .join()
+            .map_err(|_| "Lecture du JPEG interrompue")?
+            .map_err(|error| error.to_string())?;
+        let errors = read_errors.join().unwrap_or_default();
+        if !status.success() || !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            let error = String::from_utf8_lossy(&errors);
+            if !error.trim().is_empty() {
+                return Err(adb_message(&error));
+            }
+            return Err("L’appareil photo n’a pas pu fournir un JPEG.".into());
+        }
+        Ok(bytes)
+    })?;
+    decode_photo(&output)
+}
+
+fn decode_photo(bytes: &[u8]) -> Result<RgbaImage, String> {
+    if bytes.len() as u64 > MAX_PHOTO_BYTES {
+        return Err("La photo du téléphone dépasse le budget JPEG.".into());
+    }
+    let mut decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes))
+        .map_err(|error| format!("JPEG Android · {error}"))?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 64_000_000 {
+        return Err("La définition photo dépasse le budget de traitement.".into());
+    }
+    let orientation = decoder.orientation().ok();
+    let mut frame =
+        image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
+    if let Some(orientation) = orientation {
+        frame.apply_orientation(orientation);
+    }
+    Ok(frame.into_rgba8())
+}
+
 fn adb_message(stderr: &str) -> String {
     if stderr.contains("unauthorized") {
         "Déverrouillez le téléphone et autorisez le débogage USB, puis réessayez.".into()
@@ -289,6 +434,7 @@ fn adb_message(stderr: &str) -> String {
 struct Connection {
     adb: Adb,
     remote: String,
+    photo: Option<String>,
     port: Option<u16>,
     process: Option<Child>,
 }
@@ -308,9 +454,11 @@ impl Drop for Connection {
                 timeout,
             );
         }
-        let _ = self
-            .adb
-            .run_with_timeout(&["shell", "rm", "-f", &self.remote], &cleanup, timeout);
+        let mut remove = vec!["shell", "rm", "-f", self.remote.as_str()];
+        if let Some(photo) = &self.photo {
+            remove.push(photo);
+        }
+        let _ = self.adb.run_with_timeout(&remove, &cleanup, timeout);
     }
 }
 
@@ -342,6 +490,7 @@ impl Connection {
         let mut connection = Self {
             adb,
             remote,
+            photo: None,
             port: None,
             process: None,
         };
@@ -562,6 +711,9 @@ pub fn stream(
 ) -> Result<(), String> {
     let mut connection = Connection::open(options, stop)?;
     let socket = connection.connect_video(stop)?;
+    if let Ok(mut serial) = focus.serial.lock() {
+        serial.clone_from(&connection.adb.serial);
+    }
     let _ = socket.set_write_timeout(Some(Duration::from_millis(200)));
     let mut sent = AUTO_FOCUS;
     let result = video(
@@ -594,6 +746,17 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_phone_jpeg_at_its_sensor_dimensions() {
+        let pixels = vec![120; 640 * 480 * 3];
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode(&pixels, 640, 480, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(decode_photo(&bytes).unwrap().dimensions(), (640, 480));
+        assert!(decode_photo(&bytes[..16]).is_err());
+    }
 
     #[test]
     #[ignore = "Nécessite un téléphone Android USB autorisé et le module portable dans le dossier de l’exécutable de test"]
@@ -638,6 +801,16 @@ mod tests {
             count >= 3 && stop.load(Relaxed),
             "{result:?}, {count} trames, {size:?}"
         );
+        stop.store(false, Relaxed);
+        let started = Instant::now();
+        let still = photo(options, focus.serial().unwrap(), &stop).unwrap();
+        println!(
+            "Photo JPEG Camera2 · {} × {} · {:.1} s",
+            still.width(),
+            still.height(),
+            started.elapsed().as_secs_f64()
+        );
+        assert!(!still.is_empty());
     }
 
     #[test]

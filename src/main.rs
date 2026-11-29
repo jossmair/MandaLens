@@ -10,6 +10,7 @@ mod engine;
 mod fusion_hd;
 mod gpu;
 mod icons;
+mod ocr;
 mod paper;
 mod perspective;
 mod pipeline;

@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## 0.17.3
+
+- La palette de l’image figée propose l’OCR local, la transcription mathématique en LaTeX et deux outils pour agrandir ou déflouter une zone sélectionnée.
+- Le texte reconnu peut être corrigé avant d’être copié dans le presse-papiers. Les modèles OCR sont fournis dans le portable.
+- Sur un téléphone compatible, Photo et Pause demandent un JPEG à la définition photo du capteur via Camera2. La dernière image vidéo sert de solution de repli.
+
 ## 0.17.2
 
 - Douze nouvelles icônes regroupent les retouches de l’image figée.

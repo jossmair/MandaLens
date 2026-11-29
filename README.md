@@ -11,9 +11,9 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 &nbsp;·&nbsp; <a href="#compiler-depuis-les-sources">Code et compilation</a>
 </p>
 
-![MandaLens 0.17.2 avec la palette de douze commandes à droite de Pause.](docs/media/mandalens-palette-0172.png)
+![MandaLens avec une feuille de géométrie figée et la transcription de sa formule.](docs/media/mandalens-ocr-0173.png)
 
-<sub>Une palette à trois groupes donne accès à la lumière, à la géométrie et à la finition de l’image figée.</sub>
+<sub>Après Pause, la palette donne accès aux retouches, à la lecture du texte et à la transcription des formules en LaTeX.</sub>
 
 ### De la caméra au tableau
 
@@ -22,6 +22,7 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 | Montrer une copie | Webcam, visualiseur USB, téléphone Android 12+ via Scrcpy, ou image ouverte. |
 | Clarifier le document | Direct net, **Direct IA rapide** et **Direct IA détail** pour le flux vidéo, **Cahier HD** pour retrouver des blancs clairs et des carreaux visibles, **Ultra HD** pour fusionner les vues stables. |
 | Restaurer une page | Traitement local des ombres, mise à plat des pages courbées avec UVDoc, défloutage HurrDeBlur et agrandissement neuronal. |
+| Récupérer un passage | OCR d’une page ou d’une zone sélectionnée, transcription en LaTeX d’une formule isolée, agrandissement ou défloutage neuronal d’un détail. |
 | Expliquer et partager | Loupe, annotations, cache progressif, capture de zone, carrousel des captures et PDF multipage. |
 | Occuper tout l’écran | **F11** affiche l’image et ses annotations en plein écran. **Échap** revient à l’interface. |
 
@@ -45,7 +46,9 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 
 La barre de gauche donne accès à la **Loupe pédagogique** et au **Cache progressif**. **F10** ouvre aussi le cache. Faites glisser la poignée vers le bas pour dévoiler la correction.
 
-**Espace** fige l’image. Dans la palette à droite de Pause, **Redresser la feuille** propose un cadrage automatique ou un réglage par quatre poignées. **Inclinaison** tourne l’image au degré près ou de 90°. Le cadrage et la rotation peuvent accompagner un filtre de lumière ou de finition.
+**Espace** fige l’image. Dans la palette à droite de Pause, **Redresser la feuille** propose un cadrage automatique ou un réglage par quatre poignées. **Lire et copier** extrait le texte. Pour une expression mathématique, clique sur **Lire une formule** et encadre-la seule. Le résultat LaTeX se modifie avant de le copier.
+
+Avec un téléphone Android compatible, **Photo** et **Pause** demandent une prise de vue JPEG au capteur. Le téléphone utilisé pour vérifier cette version a fourni 4 096 × 3 072 pixels avec un direct de 1 920 × 1 440. [Fonctionnement et mesures de la photo Android et de l’OCR](docs/ocr-et-photo-android.md).
 
 [Voir les mesures et les limites des traitements sur 237 documents](docs/essais-documents-0.17.md).
 
@@ -59,6 +62,6 @@ Avec Rust stable et les outils de compilation C++ Visual Studio pour Windows, ex
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 ```
 
-Les poids ONNX et les DLL d’inférence du portable sont distribués dans le ZIP de la version. Pour reconstruire cette archive complète, copiez le contenu de `MandaLens/neural/` dans `assets/neural/` et `MandaLens/DirectML.dll` dans `assets/neural/runtime/`, puis exécutez `scripts/package.ps1`.
+Les poids ONNX et les DLL d’inférence du portable sont distribués dans le ZIP de la version. Pour reconstruire l’archive, recopie `MandaLens/neural/` dans `assets/neural/`, `MandaLens/ocr/` dans `assets/ocr/` et `MandaLens/DirectML.dll` dans `assets/neural/runtime/`. Exécute ensuite `scripts/package.ps1`.
 
 Le code MandaLens est sous [licence MIT](LICENSE). Les composants et modèles tiers conservent leurs licences respectives. Consultez le dossier `licenses` du portable et les notices du dépôt.

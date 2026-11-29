@@ -1,0 +1,31 @@
+Composants OCR du portable MandaLens
+
+Les modèles PaddlePaddle suivants et leur dictionnaire sont distribués sous
+Apache-2.0. Le texte de la licence est fourni dans PaddleOCR-LICENSE.txt.
+
+PP-OCRv5 mobile, détecteur de texte au format ONNX
+https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/e6f4fa8/inference.onnx
+text-det.onnx
+a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d
+
+PP-OCRv5 mobile Latin, reconnaissance de texte au format ONNX
+https://huggingface.co/PaddlePaddle/latin_PP-OCRv5_mobile_rec_onnx/resolve/89d3a50/inference.onnx
+text-rec.onnx
+7888113072263cb471b93f66dd5e2ad70548dc526fa1ace760d0d973dd121498
+latin-dictionary.txt est la liste de caractères extraite du fichier inference.yml
+à cette révision. MandaLens ajoute les classes CTC vide et espace à l’exécution.
+
+PP-FormulaNet_plus-S, reconnaissance de formules
+https://huggingface.co/PaddlePaddle/PP-FormulaNet_plus-S
+Export ONNX fourni par GreatV/oar-ocr
+https://github.com/GreatV/oar-ocr/releases/download/v0.3.0/pp-formulanet_plus-s.onnx
+formula.onnx
+449d205c8fb2fe0a9b134a5e4a0f2421c2e7812fd902ea67dfda4e9ef4588978
+
+Vocabulaire PP-FormulaNet fourni par GreatV/oar-ocr
+https://www.modelscope.cn/models/greatv/oar-ocr/resolve/master/pp-formulanet-tokenizer.json
+formula-tokenizer.json
+2811d82701ec97c192fa256aa2b4516929373870ae660326cc5b1dc879b95ff2
+Notices amont
+https://github.com/GreatV/oar-ocr/blob/main/LICENSE
+https://github.com/opendatalab/UniMERNet/blob/main/LICENSE

@@ -5,6 +5,7 @@ use crate::{
     direct::{self, PROFILE as DIRECT_PROFILE},
     gpu::{Engine, Gpu},
     icons::{self, Icon},
+    ocr,
     pipeline::{self, Noise, Pipeline, Settings, Threshold},
     projection::{self, Curtain, UV},
     Options,
@@ -49,6 +50,7 @@ enum Pane {
     Photo,
     Image,
     Advanced,
+    Ocr,
 }
 
 const COMPACT_COMMAND_HEIGHT: f32 = 42.0;
@@ -147,6 +149,40 @@ enum FrozenTool {
     Upscale,
     Grayscale,
     Reset,
+    Ocr,
+    Math,
+    RegionUpscale,
+    RegionRestore,
+}
+
+#[derive(Clone, Copy)]
+enum RegionAction {
+    Text,
+    Formula,
+    Upscale,
+    Restore,
+}
+
+#[derive(Clone, Copy)]
+enum PhoneAction {
+    Freeze,
+    Save(Export),
+}
+
+enum PhonePhoto {
+    Waiting {
+        action: PhoneAction,
+        serial: String,
+    },
+    Taking {
+        action: PhoneAction,
+        result: Receiver<Result<RgbaImage, String>>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    },
+    Rendering {
+        action: PhoneAction,
+        generation: u64,
+    },
 }
 
 impl FrozenTool {
@@ -192,7 +228,14 @@ impl FrozenTool {
                 settings.engine_mode = crate::engine::Mode::Manuel;
                 settings.restoration = self.model();
             }
-            Self::Polish | Self::Straighten | Self::Angle | Self::Reset => {}
+            Self::Polish
+            | Self::Straighten
+            | Self::Angle
+            | Self::Reset
+            | Self::Ocr
+            | Self::Math
+            | Self::RegionUpscale
+            | Self::RegionRestore => {}
         }
     }
 }
@@ -204,6 +247,7 @@ struct FrozenEdits {
     angle: Option<u16>,
     corners: Option<crate::perspective::Corners>,
     corner_draft: Option<crate::perspective::Corners>,
+    region: Option<Arc<RgbaImage>>,
 }
 
 impl FrozenEdits {
@@ -221,7 +265,7 @@ impl FrozenEdits {
     }
 }
 
-const FROZEN_TOOLS: [[(FrozenTool, Icon, &str); 4]; 3] = [
+const FROZEN_TOOLS: [[(FrozenTool, Icon, &str); 4]; 4] = [
     [
         (
             FrozenTool::Polish,
@@ -278,6 +322,20 @@ const FROZEN_TOOLS: [[(FrozenTool, Icon, &str); 4]; 3] = [
             FrozenTool::Reset,
             Icon::FrozenReset,
             "Annuler les retouches de l’image figée",
+        ),
+    ],
+    [
+        (FrozenTool::Ocr, Icon::TextWord, "Lire le texte · OCR"),
+        (FrozenTool::Math, Icon::Document, "Lire une formule · LaTeX"),
+        (
+            FrozenTool::RegionUpscale,
+            Icon::Resolution,
+            "Agrandir une zone · IA",
+        ),
+        (
+            FrozenTool::RegionRestore,
+            Icon::ImageSettings,
+            "Améliorer une zone · IA",
         ),
     ],
 ];
@@ -345,12 +403,14 @@ pub struct App {
     last_pane: Pane,
     selecting: bool,
     selecting_text: bool,
+    region_action: Option<RegionAction>,
     text_base: Option<Arc<RgbaImage>>,
     selection: Option<Rect>,
     selection_start: Option<Pos2>,
     capture: Option<Capture>,
     using_phone: bool,
     phone_status: Option<String>,
+    phone_photo: Option<PhonePhoto>,
     android_help: bool,
     focus_sweep: Option<android::FocusSweep>,
     wanted: bool,
@@ -394,6 +454,9 @@ pub struct App {
     history_index: usize,
     history_bytes: usize,
     pdf_status: Option<Receiver<Result<PathBuf, String>>>,
+    ocr_result: Option<Receiver<Result<ocr::Reading, String>>>,
+    ocr_text: String,
+    ocr_status: String,
     loupe: bool,
     reveal: Option<f32>,
 }
@@ -787,12 +850,14 @@ impl App {
             last_pane: Pane::Source,
             selecting: false,
             selecting_text: false,
+            region_action: None,
             text_base: None,
             selection: None,
             selection_start: None,
             capture: None,
             using_phone: false,
             phone_status: None,
+            phone_photo: None,
             android_help: false,
             focus_sweep: None,
             wanted: false,
@@ -836,6 +901,9 @@ impl App {
             history_index: 0,
             history_bytes: 0,
             pdf_status: None,
+            ocr_result: None,
+            ocr_text: String::new(),
+            ocr_status: String::new(),
             loupe: false,
             reveal: None,
         };
@@ -919,7 +987,7 @@ impl App {
                 .ok()
                 .and_then(|mut state| state.terminal_error.take());
             self.capture = None;
-            if self.wanted && self.using_phone {
+            if self.wanted && self.using_phone && self.phone_photo.is_none() {
                 if let Some(error) = failure {
                     self.wanted = false;
                     self.burst = None;
@@ -928,7 +996,16 @@ impl App {
                 }
             }
         }
-        if self.wanted && self.capture.is_none() {
+        if matches!(&self.phone_photo, Some(PhonePhoto::Rendering { generation, .. }) if *generation != self.generation)
+        {
+            self.phone_photo = None;
+        }
+        self.poll_phone_photo(ctx);
+        if self.wanted
+            && self.capture.is_none()
+            && self.phone_photo.is_none()
+            && (!self.using_phone || !self.frozen)
+        {
             if self.using_phone {
                 self.event("Connexion USB au téléphone…".into());
                 self.capture = Some(Capture::start_android(self.cfg.android_camera, ctx.clone()));
@@ -992,6 +1069,21 @@ impl App {
                 }
                 self.output = Some(result);
                 self.presented += 1;
+                if matches!(&self.phone_photo, Some(PhonePhoto::Rendering { generation, .. }) if *generation == self.generation)
+                {
+                    if let Some(PhonePhoto::Rendering { action, .. }) = self.phone_photo.take() {
+                        let (width, height) = self.last.as_ref().unwrap().0.dimensions();
+                        let label = format!("Photo du téléphone · {width} × {height}");
+                        match action {
+                            PhoneAction::Freeze => self.notice = label,
+                            PhoneAction::Save(export) => {
+                                self.save_capture_as(false, export);
+                                self.notice = format!("{label} · {}", self.notice);
+                                self.frozen = false;
+                            }
+                        }
+                    }
+                }
             }
         }
         if self.cfg.profile != "hd-ultra" && self.burst.take().is_some() {
@@ -1094,16 +1186,29 @@ impl App {
         if self.pending && !self.busy {
             if let Some((source, received)) = &self.last {
                 let still = self.frozen || !self.wanted;
-                let finish_ultra = still && self.cfg.profile == "hd-ultra";
+                let sensor_photo = matches!(self.phone_photo, Some(PhonePhoto::Rendering { .. }));
+                let finish_ultra = still && self.cfg.profile == "hd-ultra" && !sensor_photo;
                 let held = self
                     .held
                     .as_ref()
                     .filter(|(image, _)| image.dimensions() == source.dimensions());
                 let frozen_tool = self.frozen.then_some(self.frozen_edits.tool).flatten();
-                let mut filters = self.cfg.filters.clone();
+                let region = self.frozen_edits.region.as_ref().filter(|_| self.frozen);
+                let mut filters = if region.is_some() {
+                    Settings::default()
+                } else {
+                    self.cfg.filters.clone()
+                };
                 if self.frozen {
                     self.frozen_edits.apply(&mut filters);
                 }
+                if sensor_photo {
+                    filters.output_height = 0;
+                    filters.upscale = 1.0;
+                    filters.neural = false;
+                    filters.neural_model = crate::sr::Model::Aucun;
+                }
+                let finish_ultra = finish_ultra && region.is_none();
                 let work = Work {
                     generation: self.generation,
                     samples: if finish_ultra {
@@ -1111,8 +1216,8 @@ impl App {
                     } else {
                         vec![]
                     },
-                    raw: Arc::clone(source),
-                    source: held.map_or_else(|| Arc::clone(source), |(image, _)| Arc::clone(image)),
+                    raw: Arc::clone(region.unwrap_or(source)),
+                    source: Arc::clone(region.or(held.map(|(image, _)| image)).unwrap_or(source)),
                     settings: filters,
                     engine: self.cfg.engine,
                     still,
@@ -1211,6 +1316,10 @@ impl App {
     }
 
     fn reset_source(&mut self) {
+        self.cancel_phone_photo();
+        self.ocr_result = None;
+        self.ocr_text.clear();
+        self.ocr_status.clear();
         self.frozen_edits = FrozenEdits::default();
         self.clear_selection();
         self.burst = None;
@@ -1226,6 +1335,7 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.cancel_phone_photo();
         self.burst = None;
         self.wanted = false;
         self.phone_status = None;
@@ -1303,6 +1413,116 @@ impl App {
         ctx.request_repaint();
     }
 
+    fn cancel_phone_photo(&mut self) {
+        if let Some(PhonePhoto::Taking { cancel, .. }) = self.phone_photo.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn request_phone_photo(&mut self, action: PhoneAction) -> bool {
+        if self.phone_photo.is_some() {
+            return true;
+        }
+        if self.frozen
+            || !self.wanted
+            || !self.using_phone
+            || self.selecting
+            || !self.cfg.phone_full_resolution.unwrap_or(true)
+        {
+            return false;
+        }
+        let Some(capture) = &self.capture else {
+            return false;
+        };
+        let Some(serial) = capture.focus.as_ref().and_then(|control| control.serial()) else {
+            return false;
+        };
+        capture.stop();
+        self.focus_sweep = None;
+        self.burst = None;
+        self.held = None;
+        self.samples.clear();
+        self.clear_selection();
+        self.phone_photo = Some(PhonePhoto::Waiting { action, serial });
+        self.notice = "Prise de vue haute définition sur le téléphone…".into();
+        self.ctx.request_repaint();
+        true
+    }
+
+    fn poll_phone_photo(&mut self, ctx: &Context) {
+        match self.phone_photo.take() {
+            Some(PhonePhoto::Waiting { action, serial }) if self.capture.is_none() => {
+                let options = self.cfg.android_camera;
+                let (send, result) = mpsc::channel();
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let token = Arc::clone(&cancel);
+                let repaint = ctx.clone();
+                thread::spawn(move || {
+                    let _ = send.send(android::photo(options, serial, &token));
+                    repaint.request_repaint();
+                });
+                self.phone_photo = Some(PhonePhoto::Taking {
+                    action,
+                    result,
+                    cancel,
+                });
+            }
+            Some(PhonePhoto::Taking {
+                action,
+                result,
+                cancel,
+            }) => match result.try_recv() {
+                Ok(Ok(frame)) => {
+                    self.frozen = true;
+                    self.frozen_edits = FrozenEdits::default();
+                    self.last = Some((Arc::new(frame), Instant::now()));
+                    self.generation = self.generation.wrapping_add(1);
+                    self.pending = true;
+                    self.phone_photo = Some(PhonePhoto::Rendering {
+                        action,
+                        generation: self.generation,
+                    });
+                }
+                Ok(Err(error)) => self.fallback_phone_photo(action, &error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.fallback_phone_photo(action, "Capture interrompue")
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.phone_photo = Some(PhonePhoto::Taking {
+                        action,
+                        result,
+                        cancel,
+                    });
+                }
+            },
+            current => self.phone_photo = current,
+        }
+        if self.phone_photo.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    fn fallback_phone_photo(&mut self, action: PhoneAction, error: &str) {
+        let fallback = match action {
+            _ if self.output.is_none() => String::new(),
+            PhoneAction::Freeze => {
+                self.freeze();
+                " · Image figée à la définition du direct".into()
+            }
+            PhoneAction::Save(export) => {
+                self.save_capture_as(false, export);
+                format!(" · Image vidéo utilisée · {}", self.notice)
+            }
+        };
+        self.notice = format!("Photo HD indisponible · {error}{fallback}");
+    }
+
+    fn freeze_or_phone(&mut self) {
+        if !self.request_phone_photo(PhoneAction::Freeze) {
+            self.freeze();
+        }
+    }
+
     fn freeze(&mut self) {
         self.burst = None;
         self.held = None;
@@ -1375,7 +1595,7 @@ impl App {
             return;
         }
         if pressed(Key::Space) {
-            self.freeze();
+            self.freeze_or_phone();
         }
         if ctx.input(|i| i.modifiers.ctrl) {
             if pressed(Key::Z) {
@@ -1704,7 +1924,7 @@ impl App {
                     Icon::Folder => self.open_local_image(),
                     Icon::PhotoOptions => self.toggle_pane(Pane::Photo),
                     Icon::Crop => self.start_selection(),
-                    Icon::Pause => self.freeze(),
+                    Icon::Pause => self.freeze_or_phone(),
                     Icon::Rotate => {
                         let angle = self.cfg.filters.rotation_angle();
                         self.cfg.filters.set_rotation_angle(angle + 90);
@@ -1746,7 +1966,7 @@ impl App {
 
         let bounds = ctx.available_rect();
         let left = anchor.right() + 9.0;
-        let height = 285.0_f32.min((bounds.height() - 10.0).max(1.0));
+        let height = 378.0_f32.min((bounds.height() - 10.0).max(1.0));
         let top = anchor
             .top()
             .min(bounds.bottom() - height - 5.0)
@@ -1778,9 +1998,26 @@ impl App {
                                     ui.horizontal(|ui| {
                                         for &(tool, icon, label) in row {
                                             let model = tool.model();
-                                            let installed = model
-                                                == crate::restoration::Model::Aucun
-                                                || model.installed();
+                                            let installed = match tool {
+                                                FrozenTool::RegionUpscale => {
+                                                    crate::restoration::Model::Span.installed()
+                                                }
+                                                FrozenTool::RegionRestore => {
+                                                    crate::restoration::Model::HurrDeblur
+                                                        .installed()
+                                                }
+                                                FrozenTool::Math => {
+                                                    ocr::available(ocr::Mode::Formula)
+                                                }
+                                                FrozenTool::Ocr => {
+                                                    ocr::available(ocr::Mode::Text)
+                                                        || ocr::available(ocr::Mode::Formula)
+                                                }
+                                                _ => {
+                                                    model == crate::restoration::Model::Aucun
+                                                        || model.installed()
+                                                }
+                                            };
                                             let selected = self.frozen_edits.tool == Some(tool)
                                                 || self.frozen_edits.editor == Some(tool)
                                                 || (tool == FrozenTool::Straighten
@@ -1818,6 +2055,13 @@ impl App {
         self.frozen_edits.corner_draft = None;
         let old_editor = self.frozen_edits.editor.take();
         match tool {
+            FrozenTool::Ocr => {
+                self.pane = Some(Pane::Ocr);
+                self.last_pane = Pane::Ocr;
+            }
+            FrozenTool::Math => self.start_frozen_region(RegionAction::Formula),
+            FrozenTool::RegionUpscale => self.start_frozen_region(RegionAction::Upscale),
+            FrozenTool::RegionRestore => self.start_frozen_region(RegionAction::Restore),
             FrozenTool::Reset => {
                 self.frozen_edits = FrozenEdits::default();
                 self.render_frozen("Retouches annulées");
@@ -1853,11 +2097,12 @@ impl App {
 
     fn detect_frozen_page(&mut self) {
         self.frozen_edits.corner_draft = None;
-        if let Some(corners) = self
-            .last
+        let source = self
+            .frozen_edits
+            .region
             .as_ref()
-            .and_then(|(frame, _)| crate::perspective::detect(frame))
-        {
+            .or_else(|| self.last.as_ref().map(|(frame, _)| frame));
+        if let Some(corners) = source.and_then(|frame| crate::perspective::detect(frame)) {
             self.frozen_edits.corners = Some(corners);
             self.render_frozen("Feuille redressée");
         } else {
@@ -2001,6 +2246,7 @@ impl App {
                     Pane::Photo => Icon::Camera,
                     Pane::Image => Icon::ImageSettings,
                     Pane::Advanced => Icon::Ai,
+                    Pane::Ocr => Icon::TextWord,
                 },
             );
             ui.heading(match self.last_pane {
@@ -2009,6 +2255,7 @@ impl App {
                 Pane::Photo => "Prise de photo",
                 Pane::Image => "Réglages",
                 Pane::Advanced => "MandaLens A.I.",
+                Pane::Ocr => "Lire et copier",
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons::chevron(
@@ -2024,13 +2271,14 @@ impl App {
         });
         ui.separator();
         egui::ScrollArea::vertical().max_height(height).id_salt(match self.last_pane {
-                    Pane::Source => "source", Pane::Android => "android", Pane::Photo => "photo", Pane::Image => "image", Pane::Advanced => "engine",
+                    Pane::Source => "source", Pane::Android => "android", Pane::Photo => "photo", Pane::Image => "image", Pane::Advanced => "engine", Pane::Ocr => "ocr",
                 }).show(ui, |ui| {
                     match self.last_pane {
                         Pane::Source => { self.source_options(ctx, ui); return; }
                         Pane::Android => { self.android_options(ui); return; }
                         Pane::Photo => { self.photo_options(ui); return; }
                         Pane::Advanced => { self.quality_panel(ui); return; }
+                        Pane::Ocr => { self.ocr_panel(ui); return; }
                         Pane::Image => {}
                     }
                     ui.add_space(6.0);
@@ -3320,6 +3568,13 @@ impl App {
                 [(24, "24 i/s"), (30, "30 i/s"), (60, "60 i/s")],
             );
         });
+        let mut native_photo = self.cfg.phone_full_resolution.unwrap_or(true);
+        if ui.checkbox(&mut native_photo, "Photo et Pause en haute définition")
+            .on_hover_text("Demande un JPEG à l’appareil photo du téléphone. Le direct reprend après une photo.")
+            .changed()
+        {
+            self.cfg.phone_full_resolution = Some(native_photo);
+        }
         let after = self.cfg.android_camera;
         if active
             && (before.facing != after.facing
@@ -3542,7 +3797,144 @@ impl App {
         }
     }
 
+    fn ocr_panel(&mut self, ui: &mut egui::Ui) {
+        let ready = self.output.is_some() && self.ocr_result.is_none();
+        control_card(ui, |ui| {
+            if tool_row(
+                ui,
+                Icon::TextWord,
+                "Lire la page",
+                ready && ocr::available(ocr::Mode::Text),
+                false,
+            )
+            .clicked()
+            {
+                if let Some(frame) = &self.output {
+                    let image = image::imageops::thumbnail(&frame.output, 2200, 2200);
+                    self.start_ocr(image, ocr::Mode::Text);
+                }
+            }
+            if tool_row(
+                ui,
+                Icon::Crop,
+                "Lire une zone",
+                ready && ocr::available(ocr::Mode::Text),
+                false,
+            )
+            .clicked()
+            {
+                self.start_frozen_region(RegionAction::Text);
+            }
+            if tool_row(
+                ui,
+                Icon::Document,
+                "Lire une formule en LaTeX",
+                ready && ocr::available(ocr::Mode::Formula),
+                false,
+            )
+            .clicked()
+            {
+                self.start_frozen_region(RegionAction::Formula);
+            }
+        });
+        if !self.ocr_status.is_empty() {
+            ui.label(&self.ocr_status);
+        }
+        if !self.ocr_text.is_empty() {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.ocr_text)
+                    .desired_width(ui.available_width())
+                    .desired_rows(8),
+            );
+            if tool_row(ui, Icon::Compare, "Copier le résultat", true, false).clicked() {
+                let copied = (|| -> Result<(), arboard::Error> {
+                    if self.clipboard.is_none() {
+                        self.clipboard = Some(arboard::Clipboard::new()?);
+                    }
+                    if let Some(clipboard) = &mut self.clipboard {
+                        clipboard.set_text(self.ocr_text.as_str())?;
+                    }
+                    Ok(())
+                })();
+                self.notice =
+                    copied.map_or_else(|error| error.to_string(), |()| "Texte copié".into());
+            }
+        }
+    }
+
+    fn start_ocr(&mut self, image: RgbaImage, mode: ocr::Mode) {
+        if self.ocr_result.is_some() {
+            return;
+        }
+        let (send, receive) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        self.ocr_result = Some(receive);
+        self.ocr_text.clear();
+        self.ocr_status = match mode {
+            ocr::Mode::Text => "Lecture du texte en cours…",
+            ocr::Mode::Formula => "Lecture de la formule en cours…",
+        }
+        .into();
+        self.pane = Some(Pane::Ocr);
+        self.last_pane = Pane::Ocr;
+        thread::spawn(move || {
+            let _ = send.send(ocr::read(&image, mode));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_frozen_region(&mut self, action: RegionAction) {
+        if !self.frozen || self.output.is_none() {
+            return;
+        }
+        self.clear_selection();
+        self.frozen_edits.corner_draft = None;
+        self.frozen_edits.editor = None;
+        self.selecting = true;
+        self.region_action = Some(action);
+        self.annotations.enabled = false;
+        self.cfg.comparison = Comparison::Amelioree;
+        self.pane = None;
+        self.notice = match action {
+            RegionAction::Formula => {
+                "Encadre une seule formule, avec ses exposants et ses dénominateurs."
+            }
+            RegionAction::Text => "Encadre le texte à lire.",
+            RegionAction::Upscale => "Encadre la zone à agrandir.",
+            RegionAction::Restore => "Encadre la zone à améliorer.",
+        }
+        .into();
+    }
+
+    fn finish_frozen_region(&mut self, action: RegionAction) {
+        let (Some(rect), Some(frame)) = (self.selection, &self.output) else {
+            return;
+        };
+        let Some(image) = crop_region(&frame.output, rect) else {
+            self.notice = "Sélection trop petite.".into();
+            return;
+        };
+        match action {
+            RegionAction::Text => self.start_ocr(image, ocr::Mode::Text),
+            RegionAction::Formula => self.start_ocr(image, ocr::Mode::Formula),
+            RegionAction::Upscale | RegionAction::Restore => {
+                let tool = if matches!(action, RegionAction::Upscale) {
+                    FrozenTool::Upscale
+                } else {
+                    FrozenTool::Deblur
+                };
+                self.frozen_edits = FrozenEdits {
+                    tool: Some(tool),
+                    region: Some(Arc::new(image)),
+                    ..FrozenEdits::default()
+                };
+                self.render_frozen("Amélioration de la zone en cours…");
+            }
+        }
+    }
+
     fn start_selection(&mut self) {
+        self.region_action = None;
         self.selecting_text = false;
         self.selecting = !self.selecting;
         self.selection_start = None;
@@ -3555,6 +3947,7 @@ impl App {
     }
 
     fn clear_selection(&mut self) {
+        self.region_action = None;
         self.selecting_text = false;
         self.selection = None;
         self.selection_start = None;
@@ -3591,7 +3984,9 @@ impl App {
                 self.selection_start = None;
                 if self.selection.is_some() {
                     self.selecting = false;
-                    if self.selecting_text {
+                    if let Some(action) = self.region_action.take() {
+                        self.finish_frozen_region(action);
+                    } else if self.selecting_text {
                         self.restore_text_region();
                     } else {
                         self.save_capture_as(true, Export::Selection);
@@ -3702,7 +4097,12 @@ impl App {
     }
 
     fn save_capture(&mut self, clipboard: bool) {
-        self.save_capture_as(clipboard, self.cfg.export);
+        if clipboard
+            || self.cfg.export == Export::Selection
+            || !self.request_phone_photo(PhoneAction::Save(self.cfg.export))
+        {
+            self.save_capture_as(clipboard, self.cfg.export);
+        }
     }
 
     fn save_capture_as(&mut self, clipboard: bool, export: Export) {
@@ -4138,6 +4538,31 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        if let Some(result) = &self.ocr_result {
+            match result.try_recv() {
+                Ok(result) => {
+                    match result {
+                        Ok(reading) => {
+                            self.ocr_text = reading.text;
+                            self.ocr_status = match reading.confidence {
+                                Some(score) if score < 0.80 => {
+                                    "Lecture incertaine · vérifie le résultat".into()
+                                }
+                                Some(_) => "Texte reconnu".into(),
+                                None => "Formule reconnue en LaTeX · vérifie les symboles".into(),
+                            };
+                        }
+                        Err(error) => self.ocr_status = error,
+                    }
+                    self.ocr_result = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ocr_status = "Lecture interrompue.".into();
+                    self.ocr_result = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(status) = &self.pdf_status {
             match status.try_recv() {
                 Ok(result) => {
@@ -4159,6 +4584,7 @@ impl eframe::App for App {
             self.pane = None;
             self.frozen_edits.editor = None;
             self.frozen_edits.corner_draft = None;
+            self.region_action = None;
             self.selecting = false;
             self.selecting_text = false;
             self.selection_start = None;
@@ -4745,6 +5171,17 @@ fn choices<T: Copy + PartialEq, const N: usize>(
                 ui.selectable_value(value, option, label);
             }
         });
+}
+
+fn crop_region(frame: &RgbaImage, rect: Rect) -> Option<RgbaImage> {
+    let (width, height) = frame.dimensions();
+    let x = (rect.left().clamp(0.0, 1.0) * width as f32).floor() as u32;
+    let y = (rect.top().clamp(0.0, 1.0) * height as f32).floor() as u32;
+    let right = ((rect.right().clamp(0.0, 1.0) * width as f32).ceil() as u32).min(width);
+    let bottom = ((rect.bottom().clamp(0.0, 1.0) * height as f32).ceil() as u32).min(height);
+    let w = right.saturating_sub(x);
+    let h = bottom.saturating_sub(y);
+    (w >= 8 && h >= 8).then(|| image::imageops::crop_imm(frame, x, y, w, h).to_image())
 }
 
 fn draw_document_handles(ui: &egui::Ui, image: Rect, corners: &mut crate::perspective::Corners) {

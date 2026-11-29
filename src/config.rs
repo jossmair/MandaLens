@@ -16,6 +16,7 @@ pub struct Config {
     pub engine: crate::gpu::Engine,
     pub camera: String,
     pub android_camera: crate::capture::android::Options,
+    pub phone_full_resolution: Option<bool>,
     pub auto_controls: Option<bool>,
     pub mode: String,
     pub profile: String,

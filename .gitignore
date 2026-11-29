@@ -8,3 +8,5 @@
 
 /assets/neural/*.onnx
 /assets/neural/runtime/*.dll
+/assets/ocr/*.onnx
+/assets/ocr/formula-tokenizer.json

@@ -2,9 +2,10 @@ Composants Android du portable MandaLens
 
 Le serveur scrcpy 5.0.1 contient le correctif MandaLens focus-scrcpy-5.0.1.patch.
 Il ajoute la commande Camera2 de mise au point sur le flux USB pour MandaLens.
+MandaLensPhoto.java ajoute un point d’entrée Camera2 pour la prise de vue JPEG en résolution photo.
 Il a été compilé avec scripts/build-android-server.ps1 depuis les sources de la version officielle.
 La licence Apache-2.0 est jointe. L’empreinte du serveur recompilé suit.
-6555924052ba16bd68443483457c999f910d15f47867fdb445917a1a66b69fb5
+4bc4417bd01582769047b27a20aa40c8011efb8337f8fa4208ec533c930b6276
 https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1
 https://github.com/Genymobile/scrcpy/tree/v5.0.1/server
 SHA-256 du ZIP Windows x64 publié

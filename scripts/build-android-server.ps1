@@ -39,6 +39,8 @@ public final class BuildConfig {
 }
 '@ | Set-Content -Encoding utf8NoBOM (Join-Path $generated.FullName 'BuildConfig.java')
 
+Copy-Item -LiteralPath (Join-Path $root 'assets/android/MandaLensPhoto.java') -Destination $generated.FullName
+
 $aidlRoot = (Resolve-Path (Join-Path $source 'server/src/main/aidl')).Path
 Push-Location $aidlRoot
 try {

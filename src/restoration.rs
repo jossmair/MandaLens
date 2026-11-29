@@ -79,7 +79,7 @@ fn directory() -> Option<PathBuf> {
     Some(exe.parent()?.join("neural"))
 }
 
-fn init() -> Result<(), String> {
+pub(crate) fn init() -> Result<(), String> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
         let runtime = directory()

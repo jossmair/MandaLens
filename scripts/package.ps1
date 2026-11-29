@@ -55,6 +55,11 @@ try {
             $entry = if ($file.Name -eq 'DirectML.dll') { 'MandaLens/DirectML.dll' } else { "MandaLens/neural/$relative" }
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$file.FullName,$entry,[IO.Compression.CompressionLevel]::Fastest)
         }
+        $ocrNames = @('text-det.onnx','text-rec.onnx','latin-dictionary.txt','formula.onnx','formula-tokenizer.json','PaddleOCR-LICENSE.txt','PROVENANCE.txt')
+        foreach ($name in $ocrNames) {
+            $file = (Get-Item -LiteralPath "assets/ocr/$name").FullName
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$file,"MandaLens/ocr/$name",[IO.Compression.CompressionLevel]::Fastest)
+        }
     } finally {
         $zip.Dispose()
     }
