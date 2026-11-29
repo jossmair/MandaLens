@@ -214,13 +214,24 @@ pub fn button(
     enabled: bool,
     selected: bool,
 ) -> egui::Response {
+    button_sized(ui, icon, label, enabled, selected, 39.0)
+}
+
+pub fn button_sized(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+    selected: bool,
+    side: f32,
+) -> egui::Response {
     let texture = texture(ui, icon);
     let button = texture.as_ref().map_or_else(
         || egui::Button::new(label),
-        |texture| egui::Button::image(icon_image(texture, 32.0)),
+        |texture| egui::Button::image(icon_image(texture, side - 7.0)),
     );
     let button = button
-        .min_size(egui::vec2(39., 38.))
+        .min_size(egui::vec2(side, side - 1.0))
         .corner_radius(12)
         .frame(true);
     let button = if selected {
@@ -293,6 +304,35 @@ pub fn chevron(ui: &mut Ui, angle: f32, label: &str) -> egui::Response {
     response.on_hover_text(label)
 }
 
+pub fn gear(ui: &mut Ui) -> egui::Response {
+    let response = ui.add(
+        egui::Button::new("")
+            .min_size(egui::vec2(29.0, 29.0))
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(9),
+    );
+    let center = response.rect.center();
+    let mut points = Vec::with_capacity(33);
+    for tooth in 0..8 {
+        let angle = tooth as f32 * std::f32::consts::TAU / 8.0;
+        for (offset, radius) in [(-0.35, 6.3), (-0.19, 8.3), (0.19, 8.3), (0.35, 6.3)] {
+            points.push(center + egui::Vec2::angled(angle + offset) * radius);
+        }
+    }
+    points.push(points[0]);
+    let color = if response.hovered() {
+        ACCENT
+    } else {
+        ui.visuals().text_color()
+    };
+    let stroke = egui::Stroke::new(1.3_f32, color);
+    ui.painter().add(egui::Shape::line(points, stroke));
+    ui.painter().circle_stroke(center, 2.6, stroke);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Paramètres"));
+    response.on_hover_text("Paramètres")
+}
+
 fn asset_texture(ui: &Ui, id: egui::Id, bytes: &[u8]) -> Option<TextureHandle> {
     let cached = ui.ctx().data(|data| data.get_temp::<TextureHandle>(id));
     cached.or_else(|| {
@@ -312,6 +352,16 @@ pub fn emblem_sized(ui: &mut Ui, icon: Icon, size: f32) {
     if let Some(texture) = texture(ui, icon) {
         ui.add(icon_image(&texture, size));
     }
+}
+
+pub fn settings_tab(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
+    let texture = texture(ui, icon);
+    let button = if let Some(texture) = texture.as_ref() {
+        egui::Button::image_and_text(icon_image(texture, 20.0), label)
+    } else {
+        egui::Button::new(label)
+    };
+    ui.add(button.selected(selected).corner_radius(9))
 }
 
 pub fn mode_card(

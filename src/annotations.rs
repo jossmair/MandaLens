@@ -43,109 +43,55 @@ impl Annotations {
         }
     }
 
-    pub fn toolbar(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        egui::Frame::new()
-            .fill(ui.visuals().panel_fill.gamma_multiply(0.88))
-            .corner_radius(16)
-            .inner_margin(egui::Margin::symmetric(6, 6))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
-                ui.set_width(64.0);
-                ui.vertical_centered(|ui| {
-                    let tools = [
-                        (Tool::Stylo, "Stylo"),
-                        (Tool::Surligneur, "Surligneur"),
-                        (Tool::Ligne, "Ligne"),
-                        (Tool::Rectangle, "Rectangle"),
-                        (Tool::Ellipse, "Ellipse"),
-                        (Tool::Fleche, "Flèche"),
-                        (Tool::Gomme, "Gomme"),
-                        (Tool::Laser, "Pointeur laser"),
-                    ];
-                    for row in tools.chunks(2) {
-                        ui.horizontal(|ui| {
-                            for &(tool, label) in row {
-                                if glyph_button(
-                                    ui,
-                                    Glyph::Tool(tool),
-                                    label,
-                                    true,
-                                    self.tool == tool,
-                                )
-                                .clicked()
-                                {
-                                    self.tool = tool;
-                                }
-                            }
-                        });
-                    }
-                    ui.separator();
-                    for row in PALETTE.chunks(3) {
-                        ui.horizontal(|ui| {
-                            for &(name, color) in row {
-                                palette_swatch(ui, &mut self.color, color, name);
-                            }
-                        });
-                    }
-                    ui.scope(|ui| {
-                        ui.spacing_mut().interact_size = egui::vec2(27.0, 21.0);
-                        ui.color_edit_button_srgba(&mut self.color)
-                            .on_hover_text("Couleur personnalisée");
-                    });
-                    ui.separator();
-                    ui.scope(|ui| {
-                        ui.spacing_mut().slider_width = 51.0;
-                        ui.spacing_mut().interact_size.y = 20.0;
-                        let value = ui.label(
-                            egui::RichText::new(format!("{:.1} px", self.thickness)).small(),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.thickness, 1.0..=14.0)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        )
-                        .labelled_by(value.id)
-                        .on_hover_text("Épaisseur du trait");
-                    });
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if glyph_button(
-                            ui,
-                            Glyph::Undo,
-                            "Annuler · Ctrl+Z",
-                            !self.undo.is_empty(),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.undo();
-                        }
-                        if glyph_button(
-                            ui,
-                            Glyph::Redo,
-                            "Rétablir · Ctrl+Y",
-                            !self.redo.is_empty(),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.redo();
-                        }
-                    });
-                    if glyph_button(
-                        ui,
-                        Glyph::Clear,
-                        "Effacer les annotations",
-                        !self.marks.is_empty(),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.clear();
-                    }
-                });
-            })
-            .response
+    pub(crate) fn command(&mut self, ui: &mut egui::Ui, glyph: Glyph, label: &str) -> bool {
+        let (enabled, selected) = match glyph {
+            Glyph::Tool(tool) => (true, self.enabled && self.tool == tool),
+            Glyph::Undo => (!self.undo.is_empty(), false),
+            Glyph::Redo => (!self.redo.is_empty(), false),
+            Glyph::Clear => (!self.marks.is_empty(), false),
+        };
+        let clicked = glyph_button(ui, glyph, label, enabled, selected).clicked();
+        if clicked {
+            match glyph {
+                Glyph::Tool(tool) => {
+                    self.tool = tool;
+                    self.enabled = true;
+                }
+                Glyph::Undo => self.undo(),
+                Glyph::Redo => self.redo(),
+                Glyph::Clear => self.clear(),
+            }
+        }
+        clicked
+    }
+
+    pub(crate) fn controls(&mut self, ui: &mut egui::Ui) {
+        for row in PALETTE.chunks(3) {
+            ui.horizontal(|ui| {
+                for &(name, color) in row {
+                    palette_swatch(ui, &mut self.color, color, name);
+                }
+            });
+        }
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size = egui::vec2(27.0, 21.0);
+            ui.color_edit_button_srgba(&mut self.color)
+                .on_hover_text("Couleur personnalisée");
+        });
+        ui.separator();
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = 51.0;
+            ui.spacing_mut().interact_size.y = 20.0;
+            let value = ui.label(egui::RichText::new(format!("{:.1} px", self.thickness)).small());
+            ui.add(
+                egui::Slider::new(&mut self.thickness, 1.0..=14.0)
+                    .show_value(false)
+                    .trailing_fill(true),
+            )
+            .labelled_by(value.id)
+            .on_hover_text("Épaisseur du trait");
+        });
+        ui.separator();
     }
 
     fn checkpoint(&mut self) {
@@ -354,8 +300,38 @@ fn palette_swatch(
         .on_hover_text(label)
 }
 
+pub(crate) fn toolbar_frame(
+    ui: &mut egui::Ui,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    egui::Frame::new()
+        .fill(ui.visuals().panel_fill.gamma_multiply(0.88))
+        .corner_radius(16)
+        .inner_margin(egui::Margin::symmetric(6, 6))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+            ui.set_width(64.0);
+            ui.vertical_centered(contents);
+        })
+        .response
+}
+
+pub(crate) const COMMANDS: [(&str, &str, Glyph); 11] = [
+    ("pen", "Stylo", Glyph::Tool(Tool::Stylo)),
+    ("highlighter", "Surligneur", Glyph::Tool(Tool::Surligneur)),
+    ("line", "Ligne", Glyph::Tool(Tool::Ligne)),
+    ("rect", "Rectangle", Glyph::Tool(Tool::Rectangle)),
+    ("ellipse", "Ellipse", Glyph::Tool(Tool::Ellipse)),
+    ("arrow", "Flèche", Glyph::Tool(Tool::Fleche)),
+    ("eraser", "Gomme", Glyph::Tool(Tool::Gomme)),
+    ("laser", "Pointeur laser", Glyph::Tool(Tool::Laser)),
+    ("undo", "Annuler · Ctrl+Z", Glyph::Undo),
+    ("redo", "Rétablir · Ctrl+Y", Glyph::Redo),
+    ("clear-annotations", "Effacer les annotations", Glyph::Clear),
+];
+
 #[derive(Clone, Copy)]
-enum Glyph {
+pub(crate) enum Glyph {
     Tool(Tool),
     Undo,
     Redo,
@@ -389,7 +365,7 @@ fn glyph_button(
     response.on_hover_text(label)
 }
 
-fn paint_glyph(painter: &egui::Painter, glyph: Glyph, center: Pos2, color: Color32) {
+pub(crate) fn paint_glyph(painter: &egui::Painter, glyph: Glyph, center: Pos2, color: Color32) {
     let stroke = Stroke::new(1.5_f32, color);
     let point = |x: f32, y: f32| center + egui::vec2(x, y);
     let line = |a: (f32, f32), b: (f32, f32)| {
@@ -622,7 +598,18 @@ mod toolbar_tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let toolbar = Annotations::new().toolbar(ui);
+                    let mut annotations = Annotations::new();
+                    let toolbar = toolbar_frame(ui, |ui| {
+                        for row in COMMANDS[..8].chunks(2) {
+                            ui.horizontal(|ui| {
+                                for &(_, label, glyph) in row {
+                                    annotations.command(ui, glyph, label);
+                                }
+                            });
+                        }
+                        ui.separator();
+                        annotations.controls(ui);
+                    });
                     assert!(viewport.contains_rect(toolbar.rect));
                     assert!(toolbar.rect.width() <= 78.0);
                     assert!(toolbar.rect.height() > toolbar.rect.width() * 3.0);

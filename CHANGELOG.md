@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## 0.17.8
+
+- Une roue dentée à gauche du chevron ouvre la fenêtre Paramètres.
+- Les quatre barres se personnalisent par glisser-déposer. Un repère indique la position d’insertion, l’œil de chaque icône permet de la masquer et la disposition est mémorisée.
+- La fenêtre rassemble la caméra, le téléphone, la photo, les profils, l’image, l’IA, l’OCR et les réglages système et projection.
+
 ## 0.17.7
 
 - Le zoom se déplace à la main dans l’image, en direct, sur une image figée et en plein écran.

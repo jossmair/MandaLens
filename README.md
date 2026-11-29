@@ -60,7 +60,9 @@ Dans **Téléphone Android → Définition des photos**, choisissez **Vidéo** o
 
 [Voir les mesures et les limites des traitements sur 237 documents](docs/essais-documents-0.17.md).
 
-MandaLens traite les images localement et conserve les réglages près de l’exécutable dans un dossier accessible en écriture.
+MandaLens traite les images localement et conserve les réglages près de l’exécutable dans un dossier accessible en écriture. La roue dentée ouvre une fenêtre qui rassemble les réglages. Dans **Barres d’outils**, glissez les icônes pour les réordonner ou les déplacer, puis utilisez l’œil pour les afficher ou les masquer. MandaLens mémorise la disposition.
+
+![Fenêtre Paramètres et ses quatre barres personnalisables](docs/media/mandalens-parametres-0178.png)
 
 ### Compiler depuis les sources
 

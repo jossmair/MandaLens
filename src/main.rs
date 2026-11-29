@@ -20,6 +20,7 @@ mod restoration;
 mod sr;
 mod sr_gpu;
 mod tiles;
+mod toolbars;
 mod ultra;
 mod window;
 

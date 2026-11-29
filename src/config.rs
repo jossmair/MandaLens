@@ -26,6 +26,7 @@ pub struct Config {
     pub rail_collapsed: bool,
     pub frozen_tools_collapsed: bool,
     pub toolbar_collapsed: bool,
+    pub toolbars: Vec<crate::toolbars::Placement>,
     pub destination: Option<PathBuf>,
     pub projector: usize,
     pub projection_zoom: Option<f32>,

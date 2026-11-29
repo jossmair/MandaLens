@@ -8,6 +8,7 @@ use crate::{
     ocr,
     pipeline::{self, Noise, Pipeline, Settings, Threshold},
     projection::{self, sub_rect, Curtain, Framing, CENTER, UV},
+    toolbars::{self, Bar},
     Options,
 };
 use eframe::egui::{self, Color32, Context, Key, Pos2, Rect, TextureHandle};
@@ -19,7 +20,7 @@ use std::{
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         mpsc::{self, Receiver},
-        Arc,
+        Arc, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -53,6 +54,104 @@ enum Pane {
     Image,
     Advanced,
     Ocr,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SettingsPage {
+    Bars,
+    Panel(Pane),
+    System,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Standard(Icon),
+    Frozen(FrozenTool),
+    Annotation(crate::annotations::Glyph),
+}
+
+type ToolbarButton = toolbars::Button<Action>;
+
+fn toolbar_catalogue() -> &'static [ToolbarButton] {
+    static BUTTONS: OnceLock<Vec<ToolbarButton>> = OnceLock::new();
+    BUTTONS.get_or_init(|| {
+        let mut buttons = Vec::new();
+        for (home, group) in [
+            (
+                Bar::Top,
+                &[
+                    ("capture", "Démarrer / arrêter la caméra", Icon::Play),
+                    ("phone", "Téléphone Android", Icon::Phone),
+                    ("photo", "Prendre une photo", Icon::Camera),
+                    ("ai", "MandaLens A.I.", Icon::Ai),
+                    ("image", "Réglages d’image", Icon::ImageSettings),
+                    ("fullscreen", "Plein écran", Icon::Fullscreen),
+                ][..],
+            ),
+            (
+                Bar::Left,
+                &[
+                    ("source", "Caméra et résolution", Icon::Screen),
+                    ("open", "Ouvrir une image", Icon::Folder),
+                    ("photo-options", "Options photo", Icon::PhotoOptions),
+                    ("selection", "Capturer une zone", Icon::Crop),
+                    ("freeze", "Figer / reprendre le direct", Icon::Pause),
+                    ("rotate", "Tourner l’image de 90°", Icon::Rotate),
+                    ("compare", "Comparer à l’original", Icon::Compare),
+                    ("annotate", "Annoter", Icon::Pen),
+                    ("loupe", "Loupe pédagogique", Icon::Loupe),
+                    ("reveal", "Cache progressif", Icon::Reveal),
+                ][..],
+            ),
+        ] {
+            buttons.extend(group.iter().map(|&(id, label, icon)| ToolbarButton {
+                id,
+                label,
+                home,
+                action: Action::Standard(icon),
+            }));
+        }
+        const FROZEN_IDS: [&str; 16] = [
+            "polish",
+            "paper",
+            "shadows",
+            "contrast",
+            "straighten",
+            "flatten",
+            "angle",
+            "upscale",
+            "deblur",
+            "denoise",
+            "grayscale",
+            "reset-edits",
+            "ocr",
+            "formula",
+            "zone-zoom",
+            "zone-restore",
+        ];
+        buttons.extend(
+            FROZEN_IDS
+                .into_iter()
+                .zip(FROZEN_TOOLS.into_iter().flatten())
+                .map(|(id, (tool, _, label))| ToolbarButton {
+                    id,
+                    label,
+                    home: Bar::Frozen,
+                    action: Action::Frozen(tool),
+                }),
+        );
+        buttons.extend(
+            crate::annotations::COMMANDS
+                .iter()
+                .map(|&(id, label, glyph)| ToolbarButton {
+                    id,
+                    label,
+                    home: Bar::Annotation,
+                    action: Action::Annotation(glyph),
+                }),
+        );
+        buttons
+    })
 }
 
 const COMPACT_COMMAND_HEIGHT: f32 = 42.0;
@@ -445,6 +544,8 @@ pub struct App {
     split: f32,
     fullscreen: bool,
     diagnostic: bool,
+    settings_open: bool,
+    settings_page: SettingsPage,
     status: String,
     notice: String,
     events: Vec<String>,
@@ -496,6 +597,7 @@ impl App {
             cfg.filters.direct_net = true;
         }
         migrate_quality_profile(&mut cfg);
+        toolbars::reconcile(&mut cfg.toolbars, toolbar_catalogue());
         if let Some(id) = opts.profile {
             if let Some(settings) = pipeline::profile(&id) {
                 cfg.filters = settings;
@@ -927,6 +1029,8 @@ impl App {
             split: 0.5,
             fullscreen: opts.fullscreen,
             diagnostic: opts.diagnostic,
+            settings_open: false,
+            settings_page: SettingsPage::Bars,
             status: "Recherche des périphériques…".into(),
             notice,
             events: vec![],
@@ -1743,7 +1847,11 @@ impl App {
     fn header(&mut self, ctx: &Context) {
         let collapsed = self.cfg.toolbar_collapsed;
         let open = ctx.animate_bool_with_time(egui::Id::new("barre-repliable"), !collapsed, 0.18);
-        if header_bar(ctx, collapsed, open, |ui| self.header_controls(ctx, ui)).clicked() {
+        let controls = header_bar(ctx, collapsed, open, |ui| self.header_controls(ctx, ui));
+        if controls.settings.clicked() {
+            self.settings_open = !self.settings_open;
+        }
+        if controls.chevron.clicked() {
             self.cfg.toolbar_collapsed = !collapsed;
             ctx.request_repaint();
         }
@@ -1752,82 +1860,23 @@ impl App {
     fn header_controls(&mut self, ctx: &Context, ui: &mut egui::Ui) {
         title_drag(ctx, brand(ui));
         ui.separator();
-        let can_start = self.capture_start_blocker().is_none();
-        if icons::button(
-            ui,
-            if self.wanted { Icon::Stop } else { Icon::Play },
-            if self.wanted {
-                "Arrêter la caméra"
-            } else {
-                "Démarrer la caméra"
-            },
-            self.wanted || can_start,
-            false,
-        )
-        .clicked()
-        {
-            self.toggle_capture();
-        }
-        if icons::button(
-            ui,
-            Icon::Phone,
-            "Téléphone Android par USB",
-            true,
-            self.pane == Some(Pane::Android) || (self.wanted && self.using_phone),
-        )
-        .clicked()
-        {
-            self.toggle_pane(Pane::Android);
-        }
-        ui.separator();
-        let ready = self.output.is_some();
-        if icons::button(ui, Icon::Camera, "Prendre une photo · F8", ready, false).clicked() {
-            self.save_capture(false);
-        }
-        let mode = QUALITY_MODES
-            .iter()
-            .find(|(id, _, _, _)| *id == self.cfg.profile)
-            .map(|(_, title, _, _)| *title);
-        let ai_hint = mode.map_or_else(
-            || "MandaLens A.I. · F9".to_owned(),
-            |title| format!("MandaLens A.I. · {title} · F9"),
-        );
-        if icons::button(
-            ui,
-            Icon::Ai,
-            &ai_hint,
-            true,
-            self.pane == Some(Pane::Advanced),
-        )
-        .clicked()
-        {
-            self.toggle_pane(Pane::Advanced);
-        }
-        if icons::button(
-            ui,
-            Icon::ImageSettings,
-            "Réglages d’image",
-            true,
-            self.pane == Some(Pane::Image),
-        )
-        .clicked()
-        {
-            self.toggle_pane(Pane::Image);
-        }
-        if icons::button(
-            ui,
-            Icon::Fullscreen,
-            if self.fullscreen {
-                "Quitter le plein écran · F11"
-            } else {
-                "Plein écran · F11"
-            },
-            true,
-            self.fullscreen,
-        )
-        .clicked()
-        {
-            self.fullscreen(ctx);
+        let buttons = self.buttons_for(Bar::Top);
+        let default = self.original_layout(Bar::Top);
+        let width = ui.available_width();
+        if !buttons.is_empty() && width > 0.0 {
+            egui::ScrollArea::horizontal()
+                .max_width(width)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for button in buttons {
+                            if button.id == "photo" && default {
+                                ui.separator();
+                            }
+                            self.toolbar_button(ctx, ui, button, 39.0);
+                        }
+                    });
+                });
         }
         if let Some(frame) = &self.output {
             let (label, dot) = if self.frozen {
@@ -1864,8 +1913,26 @@ impl App {
 
     fn annotation_controls(&mut self, ctx: &Context) {
         if self.annotations.enabled {
+            let buttons = self.buttons_for(Bar::Annotation);
+            let default = self.original_layout(Bar::Annotation);
             annotation_column(ctx, self.cfg.toolbar_collapsed, |ui| {
-                self.annotations.toolbar(ui);
+                crate::annotations::toolbar_frame(ui, |ui| {
+                    for (index, row) in buttons.chunks(2).enumerate() {
+                        if default && index == 4 {
+                            ui.separator();
+                            self.annotations.controls(ui);
+                        }
+                        ui.horizontal(|ui| {
+                            for &button in row {
+                                self.toolbar_button(ctx, ui, button, 29.0);
+                            }
+                        });
+                    }
+                    if !default {
+                        ui.separator();
+                        self.annotations.controls(ui);
+                    }
+                });
             });
         }
     }
@@ -1960,8 +2027,11 @@ impl App {
                                     egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                                 )
                                 .show(ui, |ui| {
-                                    anchor = self.tools_actions(ui);
+                                    anchor = self.tools_actions(ctx, ui);
                                 });
+                            if anchor.is_none() && self.frozen && self.output.is_some() {
+                                anchor = Some(self.frozen_chevron(ui).rect);
+                            }
                             ui.separator();
                             zoom_control(ui, &mut self.cfg.filters.zoom, self.output.is_some());
                         });
@@ -1972,101 +2042,251 @@ impl App {
         self.frozen_tools(ctx, anchor.filter(|_| show_frozen_tools));
     }
 
-    fn tools_actions(&mut self, ui: &mut egui::Ui) -> Option<Rect> {
-        let mut pause = None;
-        let ready = self.output.is_some();
-        for (icon, label, enabled, selected) in [
-            (
-                Icon::Screen,
-                "Caméra et résolution · F2",
-                true,
-                self.pane == Some(Pane::Source),
-            ),
-            (Icon::Folder, "Ouvrir une image", true, false),
-            (
-                Icon::PhotoOptions,
-                "Options photo · F3",
-                true,
-                self.pane == Some(Pane::Photo),
-            ),
-            (Icon::Crop, "Capturer une zone · F4", ready, self.selecting),
-            (
-                Icon::Pause,
-                if self.frozen {
-                    "Reprendre le direct"
+    fn buttons_for(&self, bar: Bar) -> Vec<ToolbarButton> {
+        let catalogue = toolbar_catalogue();
+        self.cfg
+            .toolbars
+            .iter()
+            .filter(|entry| entry.bar == bar && entry.visible)
+            .filter_map(|entry| {
+                catalogue
+                    .iter()
+                    .find(|button| button.id == entry.id)
+                    .copied()
+            })
+            .collect()
+    }
+
+    fn original_layout(&self, bar: Bar) -> bool {
+        self.cfg
+            .toolbars
+            .iter()
+            .filter(|entry| entry.bar == bar && entry.visible)
+            .map(|entry| entry.id.as_str())
+            .eq(toolbar_catalogue()
+                .iter()
+                .filter(|button| button.home == bar)
+                .map(|button| button.id))
+    }
+
+    fn toolbar_button(
+        &mut self,
+        ctx: &Context,
+        ui: &mut egui::Ui,
+        button: ToolbarButton,
+        side: f32,
+    ) -> Option<Rect> {
+        match button.action {
+            Action::Standard(icon) => {
+                let ready = self.output.is_some();
+                let panel = match icon {
+                    Icon::Phone => Some(Pane::Android),
+                    Icon::Screen => Some(Pane::Source),
+                    Icon::PhotoOptions => Some(Pane::Photo),
+                    Icon::Ai => Some(Pane::Advanced),
+                    Icon::ImageSettings => Some(Pane::Image),
+                    _ => None,
+                };
+                let visual = if matches!(icon, Icon::Play) && self.wanted {
+                    Icon::Stop
                 } else {
-                    "Figer l’image"
-                },
-                ready,
-                self.frozen,
-            ),
-            (Icon::Rotate, "Tourner l’image de 90°", ready, false),
-            (
-                Icon::Compare,
-                "Comparer à l’original · F6",
-                ready,
-                self.cfg.comparison != Comparison::Amelioree,
-            ),
-            (Icon::Pen, "Annoter", ready, self.annotations.enabled),
-            (Icon::Loupe, "Loupe pédagogique", ready, self.loupe),
-            (
-                Icon::Reveal,
-                "Cache progressif · F10",
-                ready,
-                self.reveal.is_some(),
-            ),
-        ] {
-            if matches!(icon, Icon::Crop) {
-                ui.separator();
-            }
-            let button = icons::button(ui, icon, label, enabled, selected);
-            if matches!(icon, Icon::Pause) && ui.clip_rect().contains(button.rect.center()) {
-                pause = Some(button.rect);
-            }
-            if button.clicked() {
-                match icon {
-                    Icon::Screen => self.toggle_pane(Pane::Source),
-                    Icon::Folder => self.open_local_image(),
-                    Icon::PhotoOptions => self.toggle_pane(Pane::Photo),
-                    Icon::Crop => self.start_selection(),
-                    Icon::Pause => self.freeze_or_phone(),
-                    Icon::Rotate => {
-                        let angle = self.cfg.filters.rotation_angle();
-                        self.cfg.filters.set_rotation_angle(angle + 90);
-                        self.clear_selection();
+                    icon
+                };
+                let ai_label;
+                let label = match icon {
+                    Icon::Play if self.wanted => "Arrêter la caméra",
+                    Icon::Play => "Démarrer la caméra",
+                    Icon::Camera => "Prendre une photo · F8",
+                    Icon::Fullscreen => "Plein écran · F11",
+                    Icon::Screen => "Caméra et résolution · F2",
+                    Icon::PhotoOptions => "Options photo · F3",
+                    Icon::Crop => "Capturer une zone · F4",
+                    Icon::Compare => "Comparer à l’original · F6",
+                    Icon::Ai => {
+                        ai_label = QUALITY_MODES
+                            .iter()
+                            .find(|(id, _, _, _)| *id == self.cfg.profile)
+                            .map_or_else(
+                                || "MandaLens A.I. · F9".into(),
+                                |(_, title, _, _)| format!("MandaLens A.I. · {title} · F9"),
+                            );
+                        &ai_label
                     }
-                    Icon::Compare => self.toggle_comparison(),
-                    Icon::Loupe => {
-                        self.loupe = !self.loupe;
-                        if self.loupe {
-                            self.reveal = None;
+                    Icon::Reveal => "Cache progressif · F10",
+                    Icon::Pause if self.frozen => "Reprendre le direct",
+                    Icon::Pause => "Figer l’image",
+                    _ => button.label,
+                };
+                let enabled = match icon {
+                    Icon::Play => self.wanted || self.capture_start_blocker().is_none(),
+                    Icon::Camera
+                    | Icon::Crop
+                    | Icon::Pause
+                    | Icon::Rotate
+                    | Icon::Compare
+                    | Icon::Pen
+                    | Icon::Loupe
+                    | Icon::Reveal => ready,
+                    _ => true,
+                };
+                let selected = match icon {
+                    Icon::Phone => self.pane == panel || (self.wanted && self.using_phone),
+                    Icon::Crop => self.selecting,
+                    Icon::Pause => self.frozen,
+                    Icon::Compare => self.cfg.comparison != Comparison::Amelioree,
+                    Icon::Pen => self.annotations.enabled,
+                    Icon::Loupe => self.loupe,
+                    Icon::Reveal => self.reveal.is_some(),
+                    Icon::Fullscreen => self.fullscreen,
+                    _ => panel.is_some() && self.pane == panel,
+                };
+                let response = icons::button_sized(ui, visual, label, enabled, selected, side);
+                if response.clicked() {
+                    if let Some(panel) = panel {
+                        self.toggle_pane(panel);
+                    } else {
+                        match icon {
+                            Icon::Play => self.toggle_capture(),
+                            Icon::Camera => self.save_capture(false),
+                            Icon::Fullscreen => self.fullscreen(ctx),
+                            Icon::Folder => self.open_local_image(),
+                            Icon::Crop => self.start_selection(),
+                            Icon::Pause => self.freeze_or_phone(),
+                            Icon::Rotate => {
+                                let angle = self.cfg.filters.rotation_angle();
+                                self.cfg.filters.set_rotation_angle(angle + 90);
+                                self.clear_selection();
+                            }
+                            Icon::Compare => self.toggle_comparison(),
+                            Icon::Pen => {
+                                self.clear_selection();
+                                self.annotations.enabled = !self.annotations.enabled;
+                            }
+                            Icon::Loupe => {
+                                self.loupe = !self.loupe;
+                                if self.loupe {
+                                    self.reveal = None;
+                                }
+                            }
+                            Icon::Reveal => self.toggle_reveal(),
+                            _ => {}
                         }
                     }
-                    Icon::Reveal => self.toggle_reveal(),
-                    Icon::Pen => {
-                        self.selecting = false;
-                        self.annotations.enabled = !self.annotations.enabled;
-                    }
-                    _ => unreachable!(),
                 }
+                matches!(icon, Icon::Pause).then_some(response.rect)
             }
-            if matches!(icon, Icon::Pause) && self.frozen && ready {
-                use std::f32::consts::FRAC_PI_2;
-                let (angle, label) = if self.cfg.frozen_tools_collapsed {
-                    (FRAC_PI_2, "Déplier les outils de l’image figée")
-                } else {
-                    (-FRAC_PI_2, "Replier les outils de l’image figée")
-                };
-                if icons::chevron(ui, angle, label).clicked() {
-                    self.cfg.frozen_tools_collapsed = !self.cfg.frozen_tools_collapsed;
-                    if self.cfg.frozen_tools_collapsed {
-                        self.frozen_edits.editor = None;
-                        self.frozen_edits.corner_draft = None;
-                    }
+            Action::Frozen(tool) => {
+                self.frozen_button(ui, tool, side);
+                None
+            }
+            Action::Annotation(glyph) => {
+                let clicked = ui
+                    .add_enabled_ui(self.output.is_some(), |ui| {
+                        self.annotations.command(ui, glyph, button.label)
+                    })
+                    .inner;
+                if clicked && matches!(glyph, crate::annotations::Glyph::Tool(_)) {
+                    self.clear_selection();
+                }
+                None
+            }
+        }
+    }
+
+    fn tools_actions(&mut self, ctx: &Context, ui: &mut egui::Ui) -> Option<Rect> {
+        let mut pause = None;
+        let default = self.original_layout(Bar::Left);
+        for button in self.buttons_for(Bar::Left) {
+            if default && button.id == "selection" {
+                ui.separator();
+            }
+            if let Some(rect) = self.toolbar_button(ctx, ui, button, 39.0) {
+                if ui.clip_rect().contains(rect.center()) {
+                    pause = Some(rect);
+                }
+                if self.frozen && self.output.is_some() {
+                    self.frozen_chevron(ui);
                 }
             }
         }
         pause
+    }
+
+    fn frozen_chevron(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let angle = std::f32::consts::FRAC_PI_2;
+        let (angle, label) = if self.cfg.frozen_tools_collapsed {
+            (angle, "Déplier les outils de l’image figée")
+        } else {
+            (-angle, "Replier les outils de l’image figée")
+        };
+        let response = icons::chevron(ui, angle, label);
+        if response.clicked() {
+            self.cfg.frozen_tools_collapsed = !self.cfg.frozen_tools_collapsed;
+            if self.cfg.frozen_tools_collapsed {
+                self.frozen_edits.editor = None;
+                self.frozen_edits.corner_draft = None;
+            }
+        }
+        response
+    }
+
+    fn frozen_button(&mut self, ui: &mut egui::Ui, tool: FrozenTool, side: f32) {
+        let &(_, icon, label) = FROZEN_TOOLS
+            .iter()
+            .flatten()
+            .find(|(choice, _, _)| *choice == tool)
+            .expect("Outil figé référencé");
+        let runtime_installed = crate::restoration::runtime_installed();
+        let model = tool.model();
+        let installed = match tool {
+            FrozenTool::RegionRestore => crate::restoration::Model::HurrDeblur.installed(),
+            FrozenTool::Math => ocr::available(ocr::Mode::Formula),
+            FrozenTool::Ocr => {
+                ocr::available(ocr::Mode::Text) || ocr::available(ocr::Mode::Formula)
+            }
+            _ => model == crate::restoration::Model::Aucun || model.installed(),
+        };
+        let uses_ocr = matches!(tool, FrozenTool::Ocr | FrozenTool::Math);
+        let needs_runtime = uses_ocr
+            || model != crate::restoration::Model::Aucun
+            || tool == FrozenTool::RegionRestore;
+        let unavailable = if !installed {
+            Some(if uses_ocr {
+                "Modèle absent du dossier ocr. Extrais le ZIP portable au complet."
+            } else {
+                "Modèle absent du dossier neural. Extrais le ZIP portable au complet."
+            })
+        } else if needs_runtime && !runtime_installed {
+            Some("Moteur local absent. Extrais le ZIP portable au complet.")
+        } else {
+            None
+        };
+        let tooltip = unavailable.map(|reason| format!("{label} · {reason}"));
+        let selected = self.frozen_edits.tool == Some(tool)
+            || self.frozen_edits.editor == Some(tool)
+            || (tool == FrozenTool::Straighten && self.frozen_edits.corners.is_some())
+            || (tool == FrozenTool::Angle && self.frozen_edits.angle.is_some());
+        let response = icons::button_sized(
+            ui,
+            icon,
+            tooltip.as_deref().unwrap_or(label),
+            self.frozen && self.output.is_some() && unavailable.is_none(),
+            selected,
+            side,
+        );
+        if self.frozen_edits.tool == Some(tool)
+            && tool != FrozenTool::RegionUpscale
+            && (self.pending || self.busy)
+        {
+            let spot = Rect::from_center_size(
+                response.rect.right_top() + egui::vec2(-8.0, 8.0),
+                egui::Vec2::splat(11.0),
+            );
+            egui::Spinner::new().color(icons::ACCENT).paint_at(ui, spot);
+        }
+        if response.clicked() {
+            self.select_frozen_tool(tool, label);
+        }
     }
 
     fn frozen_tools(&mut self, ctx: &Context, anchor: Option<Rect>) {
@@ -2091,7 +2311,8 @@ impl App {
             .top()
             .min(bounds.bottom() - height - 5.0)
             .max(bounds.top());
-        let runtime_installed = crate::restoration::runtime_installed();
+        let buttons = self.buttons_for(Bar::Frozen);
+        let default = self.original_layout(Bar::Frozen);
         let rail = egui::Area::new(id)
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(left - 88.0 * (1.0 - progress), top))
@@ -2111,73 +2332,15 @@ impl App {
                             egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                         )
                         .show(ui, |ui| {
-                            for (index, group) in FROZEN_TOOLS.iter().enumerate() {
-                                if index > 0 {
+                            for (index, row) in buttons.chunks(2).enumerate() {
+                                if default && index > 0 && index % 2 == 0 {
                                     ui.separator();
                                 }
-                                for row in group.as_chunks::<2>().0 {
-                                    ui.horizontal(|ui| {
-                                        for &(tool, icon, label) in row {
-                                            let model = tool.model();
-                                            let installed = match tool {
-                                                FrozenTool::RegionRestore => {
-                                                    crate::restoration::Model::HurrDeblur
-                                                        .installed()
-                                                }
-                                                FrozenTool::Math => {
-                                                    ocr::available(ocr::Mode::Formula)
-                                                }
-                                                FrozenTool::Ocr => {
-                                                    ocr::available(ocr::Mode::Text)
-                                                        || ocr::available(ocr::Mode::Formula)
-                                                }
-                                                _ => {
-                                                    model == crate::restoration::Model::Aucun
-                                                        || model.installed()
-                                                }
-                                            };
-                                            let uses_ocr = matches!(tool, FrozenTool::Ocr | FrozenTool::Math);
-                                            let needs_runtime = uses_ocr
-                                                || model != crate::restoration::Model::Aucun
-                                                || tool == FrozenTool::RegionRestore;
-                                            let unavailable = if !installed {
-                                                Some(if uses_ocr {
-                                                    "Modèle absent du dossier ocr. Extrais le ZIP portable au complet."
-                                                } else {
-                                                    "Modèle absent du dossier neural. Extrais le ZIP portable au complet."
-                                                })
-                                            } else if needs_runtime && !runtime_installed {
-                                                Some("Moteur local absent. Extrais le ZIP portable au complet.")
-                                            } else {
-                                                None
-                                            };
-                                            let tooltip = unavailable.map(|reason| format!("{label} · {reason}"));
-                                            let selected = self.frozen_edits.tool == Some(tool)
-                                                || self.frozen_edits.editor == Some(tool)
-                                                || (tool == FrozenTool::Straighten
-                                                    && self.frozen_edits.corners.is_some())
-                                                || (tool == FrozenTool::Angle
-                                                    && self.frozen_edits.angle.is_some());
-                                            let response = icons::button(
-                                                ui,
-                                                icon,
-                                                tooltip.as_deref().unwrap_or(label),
-                                                visible && unavailable.is_none(),
-                                                selected,
-                                            );
-                                            if self.frozen_edits.tool == Some(tool)
-                                                && tool != FrozenTool::RegionUpscale
-                                                && (self.pending || self.busy)
-                                            {
-                                                let spot = Rect::from_center_size(response.rect.right_top() + egui::vec2(-8.0, 8.0), egui::Vec2::splat(11.0));
-                                                egui::Spinner::new().color(icons::ACCENT).paint_at(ui, spot);
-                                            }
-                                            if response.clicked() {
-                                                self.select_frozen_tool(tool, label);
-                                            }
-                                        }
-                                    });
-                                }
+                                ui.horizontal(|ui| {
+                                    for &button in row {
+                                        self.toolbar_button(ctx, ui, button, 39.0);
+                                    }
+                                });
                             }
                         });
                 });
@@ -2415,122 +2578,161 @@ impl App {
             });
         });
         ui.separator();
-        egui::ScrollArea::vertical().max_height(height).id_salt(match self.last_pane {
-                    Pane::Source => "source", Pane::Android => "android", Pane::Photo => "photo", Pane::Image => "image", Pane::Advanced => "engine", Pane::Ocr => "ocr",
-                }).show(ui, |ui| {
-                    match self.last_pane {
-                        Pane::Source => { self.source_options(ctx, ui); return; }
-                        Pane::Android => { self.android_options(ui); return; }
-                        Pane::Photo => { self.photo_options(ui); return; }
-                        Pane::Advanced => { self.quality_panel(ui); return; }
-                        Pane::Ocr => { self.ocr_panel(ui); return; }
-                        Pane::Image => {}
-                    }
-                    ui.add_space(6.0);
-                    let tab_id = ui.id().with("type-de-réglages");
-                    let mut image_tab = ui.data(|data| data.get_temp::<bool>(tab_id).unwrap_or(false));
-                    ui.horizontal(|ui| {
-                        let presets = icons::named_button(ui, Icon::Document, "Profils").selected(!image_tab);
-                        if ui.add(presets).clicked() { image_tab = false; }
-                        let adjustments = icons::named_button(ui, Icon::Sliders, "Ajustements").selected(image_tab);
-                        if ui.add(adjustments).clicked() { image_tab = true; }
-                    });
-                    ui.data_mut(|data| data.insert_temp(tab_id, image_tab));
-                    ui.separator();
-                    if !image_tab {
-                        self.profile_options(ui);
-                        return;
-                    }
-                    choices(ui,"mode-affichage",&mut self.cfg.comparison,[
-                        (Comparison::Amelioree,"Image améliorée"), (Comparison::Originale,"Image originale"),
-                        (Comparison::Juxtaposee,"Côte à côte"), (Comparison::Separateur,"Séparateur")
-                    ]);
-                    slider(ui,&mut self.cfg.filters.zoom,1.0..=5.0,"Zoom");
-                    if ui.button("Réinitialiser les filtres").clicked() { self.set_profile("original"); }
-                    let s = &mut self.cfg.filters;
-                    slider(ui, &mut s.brightness, -0.6..=0.65, "Luminosité");
-                    slider(ui, &mut s.highlight_recovery, 0.0..=1.0, "Hautes lumières");
-                    slider(ui, &mut s.contrast, 0.45..=2.1, "Contraste");
-                    slider(ui, &mut s.sharpen, 0.0..=2.0, "Netteté");
-                    slider(ui, &mut s.shadows, 0.0..=1.0, "Suppression des ombres");
-                    slider(ui, &mut s.clahe, 0.0..=1.0, "Contraste local");
-                    slider(ui, &mut s.gamma, 0.4..=2.6, "Gamma");
-                    choices(
-                        ui,
-                        "bruit",
-                        &mut s.noise,
-                        [
-                            (Noise::Aucun, "Sans réduction du bruit"),
-                            (Noise::Median, "Médian"),
-                            (Noise::Gaussien, "Gaussien"),
-                            (Noise::Bilateral, "Bilatéral"),
-                        ],
-                    );
-                    ui.checkbox(&mut s.automatic, "Optimisation continue");
-                    ui.add_enabled_ui(s.automatic || s.levels || s.white_balance, |ui| {
-                        ui.checkbox(&mut s.locked, "Verrouiller les réglages automatiques");
-                    });
-                    ui.collapsing("Réglages experts", |ui| {
-                        ui.checkbox(&mut s.levels, "Niveaux automatiques");
-                        ui.checkbox(&mut s.white_balance, "Balance des blancs automatique");
-                        slider(ui, &mut s.temperature, -1.0..=1.0, "Température");
-                        slider(ui, &mut s.tint, -1.0..=1.0, "Teinte");
-                        slider(ui, &mut s.saturation, 0.0..=2.0, "Saturation");
-                        ui.checkbox(&mut s.grayscale, "Niveaux de gris");
-                        ui.checkbox(&mut s.invert, "Inverser les couleurs");
-                        slider(ui, &mut s.clip, 1.0..=8.0, "Limite CLAHE");
-                        ui.add(egui::Slider::new(&mut s.tile, 16..=256).text("Taille des régions"));
-                        slider(ui, &mut s.radius, 0.4..=5.0, "Rayon de netteté");
-                        slider(ui, &mut s.edge, 0.0..=16.0, "Seuil de netteté");
-                        choices(
-                            ui,
-                            "seuil",
-                            &mut s.threshold,
-                            [
-                                (Threshold::Aucun, "Sans seuillage"),
-                                (Threshold::Moyenne, "Moyenne locale"),
-                                (Threshold::Gaussien, "Gaussien adaptatif"),
-                                (Threshold::Sauvola, "Sauvola"),
-                                (Threshold::Otsu, "Otsu"),
-                                (Threshold::Bradley, "Bradley-Roth"),
-                                (Threshold::Niblack, "Niblack"),
-                            ],
-                        );
-                        ui.add(egui::Slider::new(&mut s.window, 3..=151).text("Fenêtre locale"));
-                        slider(ui, &mut s.sensitivity, 0.0..=28.0, "Sensibilité");
-                        slider(ui, &mut s.binary_mix, 0.0..=1.0, "Mélange du seuillage");
-                        choices(
-                            ui,
-                            "agrandissement",
-                            &mut s.upscale,
-                            [
-                                (1.0, "Taille native"),
-                                (1.5, "×1,5"),
-                                (2.0, "×2"),
-                                (4.0, "×4"),
-                            ],
-                        );
-                        ui.checkbox(&mut s.lanczos, "Interpolation Lanczos");
-                    });
-                    ui.collapsing("Perspective", |ui| {
-                    let s = &mut self.cfg.filters;
-                    ui.checkbox(&mut s.perspective,"Redresser la feuille");
-                    if ui.add_enabled(self.last.is_some(),egui::Button::new("Détecter les coins et les verrouiller"))
-                        .on_hover_text("Cherche une feuille claire sur un fond plus sombre. Les coins restent fixes après la détection.").clicked() {
-                        if let Some(corners) = self.last.as_ref().and_then(|(input,_)|crate::perspective::detect(input)) {
-                            s.corners = corners;
-                            s.perspective = true;
-                        } else { self.notice = "Aucun contour de feuille suffisamment net".into(); }
-                    }
-                    for (i,name) in ["Haut gauche","Haut droit","Bas droit","Bas gauche"].into_iter().enumerate() {
-                        ui.label(name);
-                        slider(ui,&mut s.corners[i][0],0.0..=1.0,"Horizontal");
-                        slider(ui,&mut s.corners[i][1],0.0..=1.0,"Vertical");
-                    }
-                    if !crate::perspective::valid(s.corners) { ui.label("Les coins doivent former un quadrilatère convexe."); }
-                    if ui.button("Réinitialiser les coins").clicked() { s.corners = crate::perspective::FRAME; }
-                });
-                });
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .id_salt(match self.last_pane {
+                Pane::Source => "source",
+                Pane::Android => "android",
+                Pane::Photo => "photo",
+                Pane::Image => "image",
+                Pane::Advanced => "engine",
+                Pane::Ocr => "ocr",
+            })
+            .show(ui, |ui| self.pane_content(ctx, ui, self.last_pane));
+    }
+
+    fn pane_content(&mut self, ctx: &Context, ui: &mut egui::Ui, pane: Pane) {
+        match pane {
+            Pane::Source => {
+                self.source_options(ctx, ui);
+                return;
+            }
+            Pane::Android => {
+                self.android_options(ui);
+                return;
+            }
+            Pane::Photo => {
+                self.photo_options(ui);
+                return;
+            }
+            Pane::Advanced => {
+                self.quality_panel(ui);
+                return;
+            }
+            Pane::Ocr => {
+                self.ocr_panel(ui);
+                return;
+            }
+            Pane::Image => {}
+        }
+        ui.add_space(6.0);
+        let tab_id = ui.id().with("type-de-réglages");
+        let mut image_tab = ui.data(|data| data.get_temp::<bool>(tab_id).unwrap_or(false));
+        ui.horizontal(|ui| {
+            let presets = icons::named_button(ui, Icon::Document, "Profils").selected(!image_tab);
+            if ui.add(presets).clicked() {
+                image_tab = false;
+            }
+            let adjustments =
+                icons::named_button(ui, Icon::Sliders, "Ajustements").selected(image_tab);
+            if ui.add(adjustments).clicked() {
+                image_tab = true;
+            }
+        });
+        ui.data_mut(|data| data.insert_temp(tab_id, image_tab));
+        ui.separator();
+        if !image_tab {
+            self.profile_options(ui);
+            return;
+        }
+        choices(
+            ui,
+            "mode-affichage",
+            &mut self.cfg.comparison,
+            [
+                (Comparison::Amelioree, "Image améliorée"),
+                (Comparison::Originale, "Image originale"),
+                (Comparison::Juxtaposee, "Côte à côte"),
+                (Comparison::Separateur, "Séparateur"),
+            ],
+        );
+        slider(ui, &mut self.cfg.filters.zoom, 1.0..=5.0, "Zoom");
+        if ui.button("Réinitialiser les filtres").clicked() {
+            self.set_profile("original");
+        }
+        let s = &mut self.cfg.filters;
+        slider(ui, &mut s.brightness, -0.6..=0.65, "Luminosité");
+        slider(ui, &mut s.highlight_recovery, 0.0..=1.0, "Hautes lumières");
+        slider(ui, &mut s.contrast, 0.45..=2.1, "Contraste");
+        slider(ui, &mut s.sharpen, 0.0..=2.0, "Netteté");
+        slider(ui, &mut s.shadows, 0.0..=1.0, "Suppression des ombres");
+        slider(ui, &mut s.clahe, 0.0..=1.0, "Contraste local");
+        slider(ui, &mut s.gamma, 0.4..=2.6, "Gamma");
+        choices(
+            ui,
+            "bruit",
+            &mut s.noise,
+            [
+                (Noise::Aucun, "Sans réduction du bruit"),
+                (Noise::Median, "Médian"),
+                (Noise::Gaussien, "Gaussien"),
+                (Noise::Bilateral, "Bilatéral"),
+            ],
+        );
+        ui.checkbox(&mut s.automatic, "Optimisation continue");
+        ui.add_enabled_ui(s.automatic || s.levels || s.white_balance, |ui| {
+            ui.checkbox(&mut s.locked, "Verrouiller les réglages automatiques");
+        });
+        ui.collapsing("Réglages experts", |ui| {
+            ui.checkbox(&mut s.levels, "Niveaux automatiques");
+            ui.checkbox(&mut s.white_balance, "Balance des blancs automatique");
+            slider(ui, &mut s.temperature, -1.0..=1.0, "Température");
+            slider(ui, &mut s.tint, -1.0..=1.0, "Teinte");
+            slider(ui, &mut s.saturation, 0.0..=2.0, "Saturation");
+            ui.checkbox(&mut s.grayscale, "Niveaux de gris");
+            ui.checkbox(&mut s.invert, "Inverser les couleurs");
+            slider(ui, &mut s.clip, 1.0..=8.0, "Limite CLAHE");
+            ui.add(egui::Slider::new(&mut s.tile, 16..=256).text("Taille des régions"));
+            slider(ui, &mut s.radius, 0.4..=5.0, "Rayon de netteté");
+            slider(ui, &mut s.edge, 0.0..=16.0, "Seuil de netteté");
+            choices(
+                ui,
+                "seuil",
+                &mut s.threshold,
+                [
+                    (Threshold::Aucun, "Sans seuillage"),
+                    (Threshold::Moyenne, "Moyenne locale"),
+                    (Threshold::Gaussien, "Gaussien adaptatif"),
+                    (Threshold::Sauvola, "Sauvola"),
+                    (Threshold::Otsu, "Otsu"),
+                    (Threshold::Bradley, "Bradley-Roth"),
+                    (Threshold::Niblack, "Niblack"),
+                ],
+            );
+            ui.add(egui::Slider::new(&mut s.window, 3..=151).text("Fenêtre locale"));
+            slider(ui, &mut s.sensitivity, 0.0..=28.0, "Sensibilité");
+            slider(ui, &mut s.binary_mix, 0.0..=1.0, "Mélange du seuillage");
+            choices(
+                ui,
+                "agrandissement",
+                &mut s.upscale,
+                [
+                    (1.0, "Taille native"),
+                    (1.5, "×1,5"),
+                    (2.0, "×2"),
+                    (4.0, "×4"),
+                ],
+            );
+            ui.checkbox(&mut s.lanczos, "Interpolation Lanczos");
+        });
+        ui.collapsing("Perspective", |ui| {
+        let s = &mut self.cfg.filters;
+        ui.checkbox(&mut s.perspective,"Redresser la feuille");
+        if ui.add_enabled(self.last.is_some(),egui::Button::new("Détecter les coins et les verrouiller"))
+            .on_hover_text("Cherche une feuille claire sur un fond plus sombre. Les coins restent fixes après la détection.").clicked() {
+            if let Some(corners) = self.last.as_ref().and_then(|(input,_)|crate::perspective::detect(input)) {
+                s.corners = corners;
+                s.perspective = true;
+            } else { self.notice = "Aucun contour de feuille suffisamment net".into(); }
+        }
+        for (i,name) in ["Haut gauche","Haut droit","Bas droit","Bas gauche"].into_iter().enumerate() {
+            ui.label(name);
+            slider(ui,&mut s.corners[i][0],0.0..=1.0,"Horizontal");
+            slider(ui,&mut s.corners[i][1],0.0..=1.0,"Vertical");
+        }
+        if !crate::perspective::valid(s.corners) { ui.label("Les coins doivent former un quadrilatère convexe."); }
+        if ui.button("Réinitialiser les coins").clicked() { s.corners = crate::perspective::FRAME; }
+    });
     }
 
     fn profile_options(&mut self, ui: &mut egui::Ui) {
@@ -3365,189 +3567,250 @@ impl App {
     }
 
     fn settings(&mut self, ctx: &Context) {
-        let mut open = self.diagnostic;
-        egui::Window::new("Paramètres et diagnostic")
+        if std::mem::take(&mut self.diagnostic) {
+            self.settings_page = SettingsPage::System;
+            self.settings_open = true;
+        }
+        if !self.settings_open {
+            return;
+        }
+        let mut open = self.settings_open;
+        egui::Window::new("Paramètres de MandaLens")
+            .id(egui::Id::new("parametres-mandalens"))
             .open(&mut open)
-            .default_width(510.0)
-            .vscroll(true)
+            .default_size(egui::vec2(750.0, 600.0))
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                if ui.checkbox(&mut self.cfg.light, "Thème clair").changed() {
-                    theme(ctx, self.cfg.light);
-                }
-                ui.separator();
-                ui.heading("Traitement");
-                choices(
-                    ui,
-                    "moteur",
-                    &mut self.cfg.engine,
-                    [
-                        (Engine::Automatique, "Automatique"),
-                        (Engine::Gpu, "GPU"),
-                        (Engine::Cpu, "CPU"),
-                    ],
-                );
-                ui.label(&self.adapter);
-                if let Some(frame) = &self.output {
-                    ui.label(if frame.gpu {
-                        "Traitement mixte · tons GPU"
-                    } else {
-                        "Traitement CPU"
-                    });
-                }
-                ui.heading("Acquisition · Media Foundation");
-                ui.label(&self.status);
-                if let Some(camera) = self.cameras.get(self.camera) {
-                    ui.label(&camera.name);
-                }
-                ui.collapsing("Modes annoncés par le pilote", |ui| {
-                    for mode in &self.modes {
-                        ui.label(mode.label());
-                    }
-                });
-                ui.collapsing("Inventaire DirectShow",|ui| {
-                if ui.add_enabled(self.capture.is_none() && self.discovery.is_none(),egui::Button::new("Tester les filtres DirectShow"))
-                    .on_hover_text("Vérifie les noms, l’instanciation et la présence des interfaces matérielles. Arrêtez le flux avant le test.").clicked() {
-                    let (send,receive) = mpsc::channel();
-                    self.discovery = Some(receive);
-                    let ctx = ctx.clone();
-                    thread::spawn(move || {
-                        let _ = send.send(Discovery::DirectShow(capture::directshow::inspect(true)));
-                        ctx.request_repaint();
-                    });
-                }
-                match &self.directshow {
-                    Some(Ok(list)) if list.is_empty() => { ui.label("Aucun filtre de capture DirectShow"); }
-                    Some(Ok(list)) => { for item in list { ui.label(item); } }
-                    Some(Err(error)) => { ui.label(error); }
-                    None => {}
-                }
-            });
-            ui.label(format!(
-                    "Trames reçues {} · Remplacées avant traitement {}",
-                    self.captured, self.dropped
-                ));
-                if self.wanted {
-                    ui.label(format!("Acquisition {:.1} i/s · Résultats affichés {:.1} i/s",self.rates.0,self.rates.1));
-                }
-                if let Some(frame) = &self.output {
-                    ui.label(format!(
-                        "Acquisition {} × {} · Sortie {} × {}",
-                        frame.original.width(),
-                        frame.original.height(),
-                        frame.output.width(),
-                        frame.output.height()
-                    ));
-                    ui.label(format!(
-                        "Traitement {:.1} ms · Réception → résultat {:.1} ms",
-                        frame.time.as_secs_f64() * 1000.0,
-                        frame.latency.as_secs_f64() * 1000.0
-                    ));
-                    let hist = pipeline::histogram(&frame.original);
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(256.0, 52.0), egui::Sense::hover());
-                    let max = hist.iter().copied().max().unwrap_or(1).max(1) as f32;
-                    for (index, count) in hist.iter().enumerate() {
-                        let x = rect.left() + index as f32;
-                        let y = rect.bottom() - rect.height() * (*count as f32 / max).sqrt();
-                        ui.painter().line_segment(
-                            [Pos2::new(x, rect.bottom()), Pos2::new(x, y)],
-                            egui::Stroke::new(1.0_f32, Color32::from_rgb(85, 130, 249)),
-                        );
-                    }
-                }
-                if ui.button("Ouvrir une image de test").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
-                        .pick_file()
-                    {
-                        self.open_test(path);
-                    }
-                }
-                if ui.button("Exporter le journal technique").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("mandalens-diagnostic.txt")
-                        .save_file()
-                    {
-                        let mut log = format!(
-                            "MandaLens {} · Media Foundation\n",
-                            env!("CARGO_PKG_VERSION")
-                        );
-                        for camera in &self.cameras {
-                            log.push_str(&format!("Périphérique · {}\n", camera.name));
-                        }
-                        for mode in &self.modes {
-                            log.push_str(&format!("Mode · {}\n", mode.label()));
-                        }
-                        if let Some(Ok(entries)) = &self.directshow {
-                        for entry in entries { log.push_str(&format!("DirectShow · {entry}\n")); }
-                    }
-                    log.push_str(&self.events.join("\n"));
-                        self.notice = std::fs::write(path, log)
-                            .map_or_else(|e| e.to_string(), |_| "Journal enregistré".into());
-                    }
-                }
-                ui.separator();
-                ui.heading("Projection");
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Actualiser les écrans").clicked() {
-                        self.displays = projection::displays();
+                    for (page, icon, label) in [
+                        (SettingsPage::Bars, Icon::Sliders, "Barres d’outils"),
+                        (SettingsPage::Panel(Pane::Source), Icon::Screen, "Caméra"),
+                        (SettingsPage::Panel(Pane::Android), Icon::Phone, "Téléphone"),
+                        (SettingsPage::Panel(Pane::Photo), Icon::Camera, "Photo"),
+                        (
+                            SettingsPage::Panel(Pane::Image),
+                            Icon::ImageSettings,
+                            "Image",
+                        ),
+                        (
+                            SettingsPage::Panel(Pane::Advanced),
+                            Icon::Ai,
+                            "MandaLens A.I.",
+                        ),
+                        (SettingsPage::Panel(Pane::Ocr), Icon::TextWord, "OCR"),
+                        (SettingsPage::System, Icon::Engine, "Système"),
+                    ] {
+                        if icons::settings_tab(ui, icon, label, self.settings_page == page)
+                            .clicked()
+                        {
+                            self.settings_page = page;
+                        }
                     }
-                    egui::ComboBox::from_id_salt("écrans")
-                        .selected_text(self.displays.get(self.cfg.projector).map_or_else(
-                            || "Écran indisponible".into(),
-                            |d| d.label(self.cfg.projector),
-                        ))
-                        .show_ui(ui, |ui| {
-                            for (i, display) in self.displays.iter().enumerate() {
-                                if ui
-                                    .selectable_value(&mut self.cfg.projector, i, display.label(i))
-                                    .changed()
-                                {
-                                    self.projection_started = false;
-                                }
-                            }
-                        });
                 });
-                choices(
-                    ui,
-                    "rideau",
-                    &mut self.curtain,
-                    [
-                        (Curtain::Image, "Image"),
-                        (Curtain::Noir, "Écran noir"),
-                        (Curtain::Blanc, "Écran blanc"),
-                    ],
-                );
-                slider(
-                    ui,
-                    &mut self.projection_zoom,
-                    1.0..=3.0,
-                    "Zoom de projection",
-                );
-                self.cfg.projection_zoom=Some(self.projection_zoom);
-                if ui
-                    .add_enabled(
-                        self.after.is_some() || self.projection_hold.is_some(),
-                        egui::Button::new(if self.projection_hold.is_some() {
-                            "Reprendre la projection"
-                        } else {
-                            "Geler la projection"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.projection_hold = if self.projection_hold.is_some() {
-                        None
-                    } else {
-                        self.output.as_ref().map(|frame| {
-                            let image = visible_image(&frame.output, self.visible_uv());
-                            texture(ctx, None, "projection figée", &image)
-                        })
-                    };
-                }
+                ui.add_space(4.0);
                 ui.separator();
+                let key = match self.settings_page {
+                    SettingsPage::Bars => "barres",
+                    SettingsPage::Panel(Pane::Source) => "source",
+                    SettingsPage::Panel(Pane::Android) => "telephone",
+                    SettingsPage::Panel(Pane::Photo) => "photo",
+                    SettingsPage::Panel(Pane::Image) => "image",
+                    SettingsPage::Panel(Pane::Advanced) => "ia",
+                    SettingsPage::Panel(Pane::Ocr) => "ocr",
+                    SettingsPage::System => "systeme",
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt(key)
+                    .drag_to_scroll(self.settings_page != SettingsPage::Bars)
+                    .show(ui, |ui| match self.settings_page {
+                        SettingsPage::Bars => toolbar_settings(ui, &mut self.cfg.toolbars),
+                        SettingsPage::Panel(pane) => self.pane_content(ctx, ui, pane),
+                        SettingsPage::System => self.system_settings(ctx, ui),
+                    });
             });
-        self.diagnostic = open;
+        self.settings_open = open;
+    }
+
+    fn system_settings(&mut self, ctx: &Context, ui: &mut egui::Ui) {
+        if ui.checkbox(&mut self.cfg.light, "Thème clair").changed() {
+            theme(ctx, self.cfg.light);
+        }
+        ui.separator();
+        ui.heading("Traitement");
+        choices(
+            ui,
+            "moteur",
+            &mut self.cfg.engine,
+            [
+                (Engine::Automatique, "Automatique"),
+                (Engine::Gpu, "GPU"),
+                (Engine::Cpu, "CPU"),
+            ],
+        );
+        ui.label(&self.adapter);
+        if let Some(frame) = &self.output {
+            ui.label(if frame.gpu {
+                "Traitement mixte · tons GPU"
+            } else {
+                "Traitement CPU"
+            });
+        }
+        ui.heading("Acquisition · Media Foundation");
+        ui.label(&self.status);
+        if let Some(camera) = self.cameras.get(self.camera) {
+            ui.label(&camera.name);
+        }
+        ui.collapsing("Modes annoncés par le pilote", |ui| {
+            for mode in &self.modes {
+                ui.label(mode.label());
+            }
+        });
+        ui.collapsing("Inventaire DirectShow",|ui| {
+        if ui.add_enabled(self.capture.is_none() && self.discovery.is_none(),egui::Button::new("Tester les filtres DirectShow"))
+            .on_hover_text("Vérifie les noms, l’instanciation et la présence des interfaces matérielles. Arrêtez le flux avant le test.").clicked() {
+            let (send,receive) = mpsc::channel();
+            self.discovery = Some(receive);
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let _ = send.send(Discovery::DirectShow(capture::directshow::inspect(true)));
+                ctx.request_repaint();
+            });
+        }
+        match &self.directshow {
+            Some(Ok(list)) if list.is_empty() => { ui.label("Aucun filtre de capture DirectShow"); }
+            Some(Ok(list)) => { for item in list { ui.label(item); } }
+            Some(Err(error)) => { ui.label(error); }
+            None => {}
+        }
+    });
+        ui.label(format!(
+            "Trames reçues {} · Remplacées avant traitement {}",
+            self.captured, self.dropped
+        ));
+        if self.wanted {
+            ui.label(format!(
+                "Acquisition {:.1} i/s · Résultats affichés {:.1} i/s",
+                self.rates.0, self.rates.1
+            ));
+        }
+        if let Some(frame) = &self.output {
+            ui.label(format!(
+                "Acquisition {} × {} · Sortie {} × {}",
+                frame.original.width(),
+                frame.original.height(),
+                frame.output.width(),
+                frame.output.height()
+            ));
+            ui.label(format!(
+                "Traitement {:.1} ms · Réception → résultat {:.1} ms",
+                frame.time.as_secs_f64() * 1000.0,
+                frame.latency.as_secs_f64() * 1000.0
+            ));
+            let hist = pipeline::histogram(&frame.original);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(256.0, 52.0), egui::Sense::hover());
+            let max = hist.iter().copied().max().unwrap_or(1).max(1) as f32;
+            for (index, count) in hist.iter().enumerate() {
+                let x = rect.left() + index as f32;
+                let y = rect.bottom() - rect.height() * (*count as f32 / max).sqrt();
+                ui.painter().line_segment(
+                    [Pos2::new(x, rect.bottom()), Pos2::new(x, y)],
+                    egui::Stroke::new(1.0_f32, Color32::from_rgb(85, 130, 249)),
+                );
+            }
+        }
+        if ui.button("Ouvrir une image de test").clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+                .pick_file()
+            {
+                self.open_test(path);
+            }
+        }
+        if ui.button("Exporter le journal technique").clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name("mandalens-diagnostic.txt")
+                .save_file()
+            {
+                let mut log = format!(
+                    "MandaLens {} · Media Foundation\n",
+                    env!("CARGO_PKG_VERSION")
+                );
+                for camera in &self.cameras {
+                    log.push_str(&format!("Périphérique · {}\n", camera.name));
+                }
+                for mode in &self.modes {
+                    log.push_str(&format!("Mode · {}\n", mode.label()));
+                }
+                if let Some(Ok(entries)) = &self.directshow {
+                    for entry in entries {
+                        log.push_str(&format!("DirectShow · {entry}\n"));
+                    }
+                }
+                log.push_str(&self.events.join("\n"));
+                self.notice = std::fs::write(path, log)
+                    .map_or_else(|e| e.to_string(), |_| "Journal enregistré".into());
+            }
+        }
+        ui.separator();
+        ui.heading("Projection");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Actualiser les écrans").clicked() {
+                self.displays = projection::displays();
+            }
+            egui::ComboBox::from_id_salt("écrans")
+                .selected_text(self.displays.get(self.cfg.projector).map_or_else(
+                    || "Écran indisponible".into(),
+                    |d| d.label(self.cfg.projector),
+                ))
+                .show_ui(ui, |ui| {
+                    for (i, display) in self.displays.iter().enumerate() {
+                        if ui
+                            .selectable_value(&mut self.cfg.projector, i, display.label(i))
+                            .changed()
+                        {
+                            self.projection_started = false;
+                        }
+                    }
+                });
+        });
+        choices(
+            ui,
+            "rideau",
+            &mut self.curtain,
+            [
+                (Curtain::Image, "Image"),
+                (Curtain::Noir, "Écran noir"),
+                (Curtain::Blanc, "Écran blanc"),
+            ],
+        );
+        slider(
+            ui,
+            &mut self.projection_zoom,
+            1.0..=3.0,
+            "Zoom de projection",
+        );
+        self.cfg.projection_zoom = Some(self.projection_zoom);
+        if ui
+            .add_enabled(
+                self.after.is_some() || self.projection_hold.is_some(),
+                egui::Button::new(if self.projection_hold.is_some() {
+                    "Reprendre la projection"
+                } else {
+                    "Geler la projection"
+                }),
+            )
+            .clicked()
+        {
+            self.projection_hold = if self.projection_hold.is_some() {
+                None
+            } else {
+                self.output.as_ref().map(|frame| {
+                    let image = visible_image(&frame.output, self.visible_uv());
+                    texture(ctx, None, "projection figée", &image)
+                })
+            };
+        }
+        ui.separator();
     }
 
     fn android_options(&mut self, ui: &mut egui::Ui) {
@@ -4825,6 +5088,7 @@ impl eframe::App for App {
         let old_engine = self.cfg.engine;
         if !self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.pane = None;
+            self.settings_open = false;
             self.frozen_edits.editor = None;
             self.frozen_edits.corner_draft = None;
             self.region_action = None;
@@ -4842,10 +5106,10 @@ impl eframe::App for App {
             self.header(ctx);
             self.annotation_controls(ctx);
             self.tools_sidebar(ctx);
-            self.sidebar(ctx);
-            if self.diagnostic {
-                self.settings(ctx);
+            if !self.settings_open && !self.diagnostic {
+                self.sidebar(ctx);
             }
+            self.settings(ctx);
         }
         let settings = &self.cfg.filters;
         let zoom_changed = old.zoom != settings.zoom;
@@ -5012,19 +5276,24 @@ fn frequency_label((numerator, denominator): (u32, u32)) -> String {
     }
 }
 
+struct HeaderControls {
+    chevron: egui::Response,
+    settings: egui::Response,
+}
+
 fn header_bar(
     ctx: &Context,
     collapsed: bool,
     open: f32,
     contents: impl FnOnce(&mut egui::Ui),
-) -> egui::Response {
+) -> HeaderControls {
     if collapsed {
         return egui::Area::new(egui::Id::new("commandes-compactes"))
             .anchor(egui::Align2::RIGHT_TOP, [-9.0, 5.0])
             .order(egui::Order::Foreground)
             .movable(false)
             .show(ctx, |ui| {
-                let width = 3.0 * 30.0 + 29.0 + 3.0 * ui.spacing().item_spacing.x;
+                let width = 3.0 * 30.0 + 2.0 * 29.0 + 4.0 * ui.spacing().item_spacing.x;
                 ui.allocate_ui_with_layout(
                     egui::vec2(width, 32.0),
                     egui::Layout::right_to_left(egui::Align::Center),
@@ -5071,14 +5340,16 @@ fn header_bar(
         .inner
 }
 
-fn header_window_controls(ctx: &Context, ui: &mut egui::Ui, collapsed: bool) -> egui::Response {
+fn header_window_controls(ctx: &Context, ui: &mut egui::Ui, collapsed: bool) -> HeaderControls {
     App::window_controls(ctx, ui);
     let (angle, label) = if collapsed {
         (std::f32::consts::PI, "Déployer la barre")
     } else {
         (0.0, "Replier la barre vers le haut")
     };
-    icons::chevron(ui, angle, label)
+    let chevron = icons::chevron(ui, angle, label);
+    let settings = icons::gear(ui);
+    HeaderControls { chevron, settings }
 }
 
 fn welcome_camera_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
@@ -5770,6 +6041,330 @@ fn brand(ui: &mut egui::Ui) -> egui::Response {
     )
 }
 
+fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>) {
+    let catalogue = toolbar_catalogue();
+    let mut reset = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Glisse les icônes pour organiser tes barres.");
+        reset = icons::settings_tab(ui, Icon::FrozenReset, "Disposition d’origine", false)
+            .on_hover_text("Rétablir les quatre barres par défaut")
+            .clicked();
+    });
+
+    let mut movement = None;
+    for (bar, icon) in [
+        (Bar::Top, Icon::Screen),
+        (Bar::Left, Icon::Sliders),
+        (Bar::Frozen, Icon::Pause),
+        (Bar::Annotation, Icon::Pen),
+    ] {
+        ui.push_id(bar.label(), |ui| {
+            let slots = placements
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.bar == bar)
+                .filter_map(|(index, entry)| {
+                    catalogue
+                        .iter()
+                        .find(|button| button.id == entry.id)
+                        .map(|button| (index, button))
+                })
+                .collect::<Vec<_>>();
+            let count = slots
+                .iter()
+                .filter(|(index, _)| placements[*index].visible)
+                .count();
+            let accent = ui.visuals().selection.stroke.color;
+            let background = ui.visuals().faint_bg_color;
+            let border = ui.visuals().window_stroke;
+            let card = egui::Frame::new()
+                .fill(background)
+                .stroke(border)
+                .corner_radius(13)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        icons::emblem_sized(ui, icon, 23.0);
+                        ui.label(egui::RichText::new(bar.label()).strong().size(15.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{count}/{}", slots.len()))
+                                    .small()
+                                    .color(accent),
+                            )
+                            .on_hover_text("Boutons visibles dans cette barre");
+                        });
+                    });
+                    ui.add_space(2.0);
+                    let mut positions = Vec::with_capacity(slots.len());
+                    let rail = ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(9.0, 6.0);
+                        for (position, &(index, button)) in slots.iter().enumerate() {
+                            ui.push_id(button.id, |ui| {
+                                let response =
+                                    toolbar_tile(ui, *button, &mut placements[index].visible);
+                                positions.push((button.id, response.rect));
+                                response.context_menu(|ui| {
+                                    ui.strong(button.label);
+                                    if ui
+                                        .add_enabled(
+                                            position > 0,
+                                            egui::Button::new("Déplacer avant"),
+                                        )
+                                        .clicked()
+                                    {
+                                        movement =
+                                            Some((button.id, bar, Some(slots[position - 1].1.id)));
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            position + 1 < slots.len(),
+                                            egui::Button::new("Déplacer après"),
+                                        )
+                                        .clicked()
+                                    {
+                                        movement = Some((
+                                            button.id,
+                                            bar,
+                                            slots.get(position + 2).map(|(_, next)| next.id),
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                    ui.menu_button("Envoyer vers", |ui| {
+                                        for target in Bar::ALL {
+                                            if target != bar
+                                                && toolbars::accepts(target, button.id)
+                                                && ui.button(target.label()).clicked()
+                                            {
+                                                movement = Some((button.id, target, None));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                        if positions.is_empty() {
+                            ui.add_sized(
+                                [ui.available_width(), 45.0],
+                                egui::Label::new("Déposer une icône ici"),
+                            );
+                        }
+                    });
+                    (rail.response.rect, positions)
+                });
+            let drag = egui::DragAndDrop::payload::<&'static str>(ui.ctx())
+                .as_deref()
+                .copied();
+            if let (Some(id), Some(pointer)) = (drag, ui.ctx().pointer_interact_pos()) {
+                if !ui.rect_contains_pointer(card.response.rect) {
+                    return;
+                }
+                if !toolbars::accepts(bar, id) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                    return;
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                let (rail, positions) = card.inner;
+                let (before, marker) = toolbar_insertion(pointer, rail, &positions);
+                let painter = ui.painter();
+                painter.rect_stroke(
+                    card.response.rect,
+                    13,
+                    egui::Stroke::new(1.0_f32, accent),
+                    egui::StrokeKind::Inside,
+                );
+                painter.line_segment(
+                    marker,
+                    egui::Stroke::new(7.0_f32, accent.gamma_multiply(0.23)),
+                );
+                painter.line_segment(marker, egui::Stroke::new(2.0_f32, accent));
+                if card
+                    .response
+                    .dnd_release_payload::<&'static str>()
+                    .is_some()
+                {
+                    movement = Some((id, bar, before));
+                }
+            }
+        });
+    }
+
+    if reset {
+        *placements = toolbars::defaults(catalogue);
+        ui.ctx().request_repaint();
+    } else if let Some((id, bar, before)) = movement {
+        toolbars::move_button(placements, id, bar, before);
+        ui.ctx().request_repaint();
+    }
+}
+
+fn toolbar_insertion(
+    pointer: Pos2,
+    rail: Rect,
+    positions: &[(&'static str, Rect)],
+) -> (Option<&'static str>, [Pos2; 2]) {
+    let Some((_, nearest)) = positions.iter().min_by(|(_, a), (_, b)| {
+        (a.center().y - pointer.y)
+            .abs()
+            .total_cmp(&(b.center().y - pointer.y).abs())
+    }) else {
+        return (None, [rail.left_center(), rail.right_center()]);
+    };
+    let row = nearest.center().y;
+    let mut last = *nearest;
+    for (index, (id, tile)) in positions.iter().enumerate() {
+        if tile.center().y != row {
+            continue;
+        }
+        if pointer.x < tile.center().x {
+            let x = tile.left() - 4.5;
+            return (
+                Some(id),
+                [
+                    Pos2::new(x, tile.top() + 3.0),
+                    Pos2::new(x, tile.bottom() - 3.0),
+                ],
+            );
+        }
+        if let Some((next, _)) = positions
+            .get(index + 1)
+            .filter(|(_, next_tile)| next_tile.center().y != row)
+        {
+            let x = tile.right() + 4.5;
+            return (
+                Some(next),
+                [
+                    Pos2::new(x, tile.top() + 3.0),
+                    Pos2::new(x, tile.bottom() - 3.0),
+                ],
+            );
+        }
+        last = *tile;
+    }
+    let x = last.right() + 4.5;
+    (
+        None,
+        [
+            Pos2::new(x, last.top() + 3.0),
+            Pos2::new(x, last.bottom() - 3.0),
+        ],
+    )
+}
+
+fn toolbar_tile(ui: &mut egui::Ui, button: ToolbarButton, visible: &mut bool) -> egui::Response {
+    let width = 47.0;
+    let size = egui::vec2(width, 46.0);
+    let accent = ui.visuals().selection.stroke.color;
+    let visuals = ui.visuals().clone();
+    let drag_id = ui.id().with("deplacer");
+    let ghost = ui.ctx().is_being_dragged(drag_id);
+    let tile = ui.dnd_drag_source(drag_id, button.id, |ui| {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let hover = ui.rect_contains_pointer(rect);
+        let painter = ui.painter();
+        let stroke = if ghost || hover {
+            egui::Stroke::new(1.0_f32, accent)
+        } else {
+            visuals.window_stroke
+        };
+        painter.rect(
+            rect,
+            9,
+            if ghost || hover {
+                visuals.selection.bg_fill
+            } else {
+                visuals.panel_fill
+            },
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let image_rect = Rect::from_center_size(
+            rect.center() - egui::vec2(2.0, 4.0),
+            egui::Vec2::splat(28.0),
+        );
+        {
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(image_rect));
+            if !*visible {
+                ui.multiply_opacity(0.42);
+            }
+            match button.action {
+                Action::Standard(icon) => icons::emblem_sized(ui, icon, 28.0),
+                Action::Frozen(tool) => {
+                    if let Some(&(_, icon, _)) = FROZEN_TOOLS
+                        .iter()
+                        .flatten()
+                        .find(|(choice, _, _)| *choice == tool)
+                    {
+                        icons::emblem_sized(ui, icon, 28.0);
+                    }
+                }
+                Action::Annotation(glyph) => {
+                    crate::annotations::paint_glyph(
+                        ui.painter(),
+                        glyph,
+                        image_rect.center(),
+                        accent,
+                    );
+                }
+            }
+        }
+        rect
+    });
+    let eye_center = tile.inner.right_bottom() - egui::vec2(10.0, 10.0);
+    let eye = Rect::from_center_size(eye_center, egui::Vec2::splat(19.0));
+    if !ghost {
+        let toggle = ui.interact(eye, ui.id().with("visibilite"), egui::Sense::click());
+        toggle.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *visible, button.label)
+        });
+        if toggle.clicked() {
+            *visible = !*visible;
+        }
+        let hint = if *visible { "Masquer" } else { "Afficher" };
+        let color = if toggle.hovered() || *visible {
+            accent
+        } else {
+            visuals.weak_text_color()
+        };
+        let painter = ui.painter();
+        painter.circle_filled(eye_center, 7.6, visuals.panel_fill);
+        painter.add(egui::Shape::closed_line(
+            [
+                (-5.0, 0.0),
+                (-2.5, -2.3),
+                (0.0, -3.1),
+                (2.5, -2.3),
+                (5.0, 0.0),
+                (2.5, 2.3),
+                (0.0, 3.1),
+                (-2.5, 2.3),
+            ]
+            .into_iter()
+            .map(|(x, y)| eye_center + egui::vec2(x, y))
+            .collect(),
+            egui::Stroke::new(1.0_f32, color),
+        ));
+        if *visible {
+            painter.circle_filled(eye_center, 1.45, color);
+        } else {
+            painter.line_segment(
+                [
+                    eye_center + egui::vec2(-4.5, 4.5),
+                    eye_center + egui::vec2(4.5, -4.5),
+                ],
+                egui::Stroke::new(1.2_f32, color),
+            );
+        }
+        toggle
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("{hint} · {}", button.label));
+    }
+    tile.response.on_hover_text(button.label)
+}
+
 fn theme(ctx: &Context, light: bool) {
     let (theme, mut visuals, panel, surface, hover, line, text, accent) = if light {
         (
@@ -5841,6 +6436,68 @@ fn theme(ctx: &Context, light: bool) {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn toolbar_editor_drags_to_exact_slots_and_toggles_visibility() {
+        let ctx = Context::default();
+        theme(&ctx, false);
+        let mut placements = toolbars::defaults(toolbar_catalogue());
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(780.0, 650.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| toolbar_settings(ui, &mut placements));
+                },
+            )
+        };
+        frame(vec![]);
+        let idle = frame(vec![]);
+        let tiles: Vec<Rect> = idle
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect.size() == egui::vec2(47.0, 46.0) => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tiles.len(), toolbar_catalogue().len());
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let source = tiles[1].center();
+        let target = tiles[7].center() - egui::vec2(15.0, 0.0);
+        frame(vec![egui::Event::PointerMoved(source), press(source, true)]);
+        frame(vec![egui::Event::PointerMoved(target)]);
+        assert!(egui::DragAndDrop::has_payload_of_type::<&'static str>(&ctx));
+        frame(vec![press(target, false)]);
+        frame(vec![]);
+        let source = tiles[7].center();
+        let target = tiles[6].center() - egui::vec2(15.0, 0.0);
+        frame(vec![egui::Event::PointerMoved(source), press(source, true)]);
+        frame(vec![egui::Event::PointerMoved(target)]);
+        frame(vec![press(target, false)]);
+        frame(vec![]);
+        let eye = tiles[6].right_bottom() - egui::vec2(10.0, 10.0);
+        frame(vec![egui::Event::PointerMoved(eye), press(eye, true)]);
+        frame(vec![press(eye, false)]);
+        let left = placements
+            .iter()
+            .filter(|entry| entry.bar == Bar::Left)
+            .collect::<Vec<_>>();
+        assert_eq!(left[0].id, "phone");
+        assert!(!left[0].visible);
+        assert_eq!(left[1].id, "source");
+    }
 
     #[test]
     fn zoomed_capture_uses_the_visible_pixels() {
@@ -6120,7 +6777,9 @@ mod layout_tests {
                     },
                     |ctx| {
                         let open = if expanded { 1.0 } else { 0.0 };
-                        chevron = header_bar(ctx, !expanded, open, |_| {}).rect;
+                        let controls = header_bar(ctx, !expanded, open, |_| {});
+                        chevron = controls.chevron.rect;
+                        assert!(controls.settings.rect.right() <= chevron.left());
                         if expanded {
                             assert!(ctx.available_rect().top() <= 61.0);
                         } else {
@@ -6224,7 +6883,9 @@ mod layout_tests {
                 let mut tool_edge = 0.0_f32;
                 header_bar(ctx, false, 1.0, |_| {});
                 annotation_column(ctx, false, |ui| {
-                    let toolbar = Annotations::new().toolbar(ui);
+                    let toolbar = crate::annotations::toolbar_frame(ui, |ui| {
+                        Annotations::new().controls(ui);
+                    });
                     tool_edge = toolbar.rect.left();
                     assert!(viewport.contains_rect(toolbar.rect));
                 });
