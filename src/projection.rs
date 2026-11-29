@@ -71,10 +71,63 @@ pub enum Curtain {
 
 pub const UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
 
+pub const CENTER: Pos2 = Pos2::new(0.5, 0.5);
+
+pub struct Framing<'a> {
+    pub texture: Rect,
+    pub visible: Rect,
+    pub pan: Option<(&'a mut Pos2, f32)>,
+}
+
+pub fn zoomed(zoom: f32, center: Pos2) -> Rect {
+    let side = 1.0 / zoom.clamp(1.0, 8.0);
+    let half = side * 0.5;
+    let center = Pos2::new(
+        center.x.clamp(half, 1.0 - half),
+        center.y.clamp(half, 1.0 - half),
+    );
+    Rect::from_center_size(center, Vec2::splat(side))
+}
+
+pub fn sub_rect(parent: Rect, child: Rect) -> Rect {
+    let point = |p: Pos2| parent.min + p.to_vec2() * parent.size();
+    Rect::from_min_max(point(child.min), point(child.max))
+}
+
+pub fn source_rect(visible: Rect, crop: Rect) -> Rect {
+    let size = visible.size() / crop.size();
+    Rect::from_min_size(visible.min - crop.min.to_vec2() * size, size)
+}
+
+pub fn pan_image(
+    ui: &egui::Ui,
+    area: Rect,
+    target: Rect,
+    id: &'static str,
+    zoom: f32,
+    center: &mut Pos2,
+) {
+    if !area.is_positive() || !target.is_positive() {
+        return;
+    }
+    let response = ui.interact(area, ui.id().with(id), egui::Sense::drag());
+    if response.dragged_by(egui::PointerButton::Primary) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let window = zoomed(zoom, *center);
+        *center = zoomed(
+            zoom,
+            window.center() - response.drag_delta() / target.size() * window.size(),
+        )
+        .center();
+    } else if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+}
+
 pub fn draw(
     ctx: &egui::Context,
     image: Option<&TextureHandle>,
-    uv: Rect,
+    framing: Framing<'_>,
     annotation: &crate::annotations::Annotations,
     curtain: Curtain,
     zoom: f32,
@@ -91,11 +144,29 @@ pub fn draw(
             if curtain == Curtain::Image {
                 if let Some(image) = image {
                     let avail = ui.max_rect();
-                    let fitted = fit(avail, image.size_vec2() * uv.size());
+                    let fitted = fit(avail, image.size_vec2() * framing.texture.size());
                     let rect = Rect::from_center_size(fitted.center(), fitted.size() * zoom);
-                    let painter = ui.painter().with_clip_rect(avail);
-                    painter.image(image.id(), rect, uv, Color32::WHITE);
-                    annotation.paint(&painter, rect);
+                    let visible = if let Some((center, magnification)) = framing.pan {
+                        pan_image(
+                            ui,
+                            rect.intersect(avail),
+                            rect,
+                            "zoom-plein-ecran",
+                            magnification,
+                            center,
+                        );
+                        zoomed(magnification, *center)
+                    } else {
+                        framing.visible
+                    };
+                    let painter = ui.painter().with_clip_rect(avail.intersect(rect));
+                    painter.image(
+                        image.id(),
+                        rect,
+                        sub_rect(framing.texture, visible),
+                        Color32::WHITE,
+                    );
+                    annotation.paint(&painter, source_rect(rect, visible));
                     if let Some(position) = &mut curtain_position {
                         reveal(ui, rect, position);
                     }
@@ -142,4 +213,51 @@ pub fn reveal(ui: &egui::Ui, image: Rect, fraction: &mut f32) {
     }
     let grip = Rect::from_center_size(handle.center(), egui::vec2(44.0, 5.0));
     painter.rect_filled(grip, 3, Color32::from_rgb(66, 207, 246));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{CursorIcon, Event, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn zoom_pan_uses_hand_cursors_and_clamps_at_image_edges() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::splat(240.0));
+        let image = Rect::from_min_size(Pos2::new(30.0, 30.0), Vec2::new(160.0, 100.0));
+        let mut center = CENTER;
+        let mut pass = |events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(viewport),
+                    events,
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        pan_image(ui, image, image, "test-pan", 2.0, &mut center);
+                    });
+                },
+            )
+            .platform_output
+            .cursor_icon
+        };
+        let grip = image.center();
+        let _ = pass(Vec::new());
+        assert_eq!(pass(vec![Event::PointerMoved(grip)]), CursorIcon::Grab);
+        assert_eq!(
+            pass(vec![Event::PointerButton {
+                pos: grip,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]),
+            CursorIcon::Grabbing
+        );
+        let end = grip + Vec2::new(800.0, -300.0);
+        assert_eq!(pass(vec![Event::PointerMoved(end)]), CursorIcon::Grabbing);
+        assert_eq!(center, Pos2::new(0.25, 0.75));
+        assert_eq!(zoomed(2.0, center).min, Pos2::new(0.0, 0.5));
+        assert_eq!(zoomed(1.0, center), UV);
+    }
 }

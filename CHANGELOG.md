@@ -1,5 +1,10 @@
 # Journal des modifications
 
+## 0.17.7
+
+- Le zoom se déplace à la main dans l’image, en direct, sur une image figée et en plein écran.
+- Le déplacement réutilise l’image affichée et les captures de la vue améliorée suivent son cadrage.
+
 ## 0.17.6
 
 - Le triangle démarre le flux et le nouveau symbole Power cyan l’arrête.

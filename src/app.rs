@@ -7,7 +7,7 @@ use crate::{
     icons::{self, Icon},
     ocr,
     pipeline::{self, Noise, Pipeline, Settings, Threshold},
-    projection::{self, Curtain, UV},
+    projection::{self, sub_rect, Curtain, Framing, CENTER, UV},
     Options,
 };
 use eframe::egui::{self, Color32, Context, Key, Pos2, Rect, TextureHandle};
@@ -382,6 +382,7 @@ struct Processed {
     page_cropped: bool,
     original: Arc<RgbaImage>,
     output: Arc<RgbaImage>,
+    output_height: u32,
     original_preview: Option<egui::ColorImage>,
     output_preview: Option<egui::ColorImage>,
     time: Duration,
@@ -436,6 +437,7 @@ pub struct App {
     before: Option<TextureHandle>,
     after: Option<TextureHandle>,
     display_uv: Rect,
+    zoom_center: Pos2,
     pending: bool,
     frozen: bool,
     frozen_edits: FrozenEdits,
@@ -861,6 +863,7 @@ impl App {
                         generation: work.generation,
                         original,
                         output: Arc::new(output),
+                        output_height: settings.output_height,
                         original_preview,
                         output_preview,
                         time: start.elapsed(),
@@ -916,6 +919,7 @@ impl App {
             before: None,
             after: None,
             display_uv: UV,
+            zoom_center: CENTER,
             pending: false,
             frozen: false,
             frozen_edits: FrozenEdits::default(),
@@ -1244,6 +1248,8 @@ impl App {
                 } else {
                     self.cfg.filters.clone()
                 };
+                // Keep the whole frame available so panning only changes what the GPU draws.
+                filters.zoom = 1.0;
                 let retouching = self.frozen
                     && (frozen_tool.is_some()
                         || self.frozen_edits.angle.is_some()
@@ -1402,6 +1408,7 @@ impl App {
         self.before = None;
         self.after = None;
         self.display_uv = UV;
+        self.zoom_center = CENTER;
         self.pending = false;
     }
 
@@ -1705,6 +1712,18 @@ impl App {
         if self.reveal.is_some() {
             self.loupe = false;
         }
+    }
+
+    fn visible_uv(&self) -> Rect {
+        projection::zoomed(self.cfg.filters.zoom, self.zoom_center)
+    }
+
+    fn can_pan(&self) -> bool {
+        self.cfg.filters.zoom > 1.0
+            && !self.selecting
+            && !self.annotations.enabled
+            && self.reveal.is_none()
+            && self.frozen_edits.corner_draft.is_none()
     }
 
     fn toggle_pane(&mut self, pane: Pane) {
@@ -3226,6 +3245,7 @@ impl App {
         let (Some(rect), Some(frame)) = (self.selection, self.output.as_ref()) else {
             return;
         };
+        let rect = sub_rect(self.visible_uv(), rect);
         let (w, h) = frame.original.dimensions();
         let x = (rect.min.x * w as f32).floor() as u32;
         let y = (rect.min.y * h as f32).floor() as u32;
@@ -3519,9 +3539,10 @@ impl App {
                     self.projection_hold = if self.projection_hold.is_some() {
                         None
                     } else {
-                        self.output
-                            .as_ref()
-                            .map(|frame| texture(ctx, None, "projection figée", &frame.output))
+                        self.output.as_ref().map(|frame| {
+                            let image = visible_image(&frame.output, self.visible_uv());
+                            texture(ctx, None, "projection figée", &image)
+                        })
                     };
                 }
                 ui.separator();
@@ -3949,7 +3970,11 @@ impl App {
             .clicked()
             {
                 if let Some(frame) = &self.output {
-                    self.start_ocr(Arc::clone(&frame.output), ocr::Mode::Text);
+                    let input = match visible_image(&frame.output, self.visible_uv()) {
+                        Cow::Borrowed(_) => Arc::clone(&frame.output),
+                        Cow::Owned(image) => Arc::new(image),
+                    };
+                    self.start_ocr(input, ocr::Mode::Text);
                 }
             }
             if tool_row(
@@ -4055,7 +4080,8 @@ impl App {
         let (Some(rect), Some(frame)) = (self.selection, &self.output) else {
             return;
         };
-        let Some((image, crop_uv)) = crop_region(&frame.output, rect) else {
+        let Some((image, crop_uv)) = crop_region(&frame.output, sub_rect(self.visible_uv(), rect))
+        else {
             self.notice = "Sélection trop petite.".into();
             return;
         };
@@ -4075,6 +4101,7 @@ impl App {
                     frame.base = Arc::clone(&region);
                     frame.original = Arc::clone(&region);
                     frame.output = region;
+                    frame.output_height = 0;
                     frame.generation = self.generation;
                     frame.model = None;
                     frame.page_cropped = false;
@@ -4083,10 +4110,14 @@ impl App {
                 }
                 self.before = self.after.clone();
                 self.display_uv = sub_rect(self.display_uv, crop_uv);
+                self.cfg.filters.zoom = 1.0;
+                self.zoom_center = CENTER;
                 self.notice.clear();
                 self.ctx.request_repaint();
             }
             RegionAction::Restore => {
+                self.cfg.filters.zoom = 1.0;
+                self.zoom_center = CENTER;
                 self.frozen_edits = FrozenEdits {
                     tool: Some(FrozenTool::Deblur),
                     region: Some(Arc::new(image)),
@@ -4277,32 +4308,33 @@ impl App {
         let Some(frame) = &self.output else {
             return;
         };
-        let combined;
-        let image: &RgbaImage = match export {
-            Export::Originale => &frame.original,
+        let viewport = self.visible_uv();
+        let image = match export {
+            Export::Originale => Cow::Borrowed(frame.original.as_ref()),
             Export::Selection => {
                 let Some(rect) = self.selection else {
                     self.notice = "Sélectionnez une zone avant de prendre la photo".into();
                     return;
                 };
-                let (w, h) = frame.output.dimensions();
-                let x = (rect.min.x * w as f32).floor() as u32;
-                let y = (rect.min.y * h as f32).floor() as u32;
-                let right = ((rect.max.x * w as f32).ceil() as u32).min(w);
-                let bottom = ((rect.max.y * h as f32).ceil() as u32).min(h);
-                combined =
-                    image::imageops::crop_imm(frame.output.as_ref(), x, y, right - x, bottom - y)
-                        .to_image();
-                &combined
+                let Some((image, _)) = crop_pixels(&frame.output, sub_rect(viewport, rect), 1)
+                else {
+                    self.notice = "Sélection trop petite.".into();
+                    return;
+                };
+                Cow::Owned(image)
             }
-            Export::Amelioree => &frame.output,
+            Export::Amelioree => capture_view(&frame.output, viewport, frame.output_height),
             Export::Annotee => {
-                combined = self.annotations.composite(&frame.output);
-                &combined
+                let annotated = self.annotations.composite(&frame.output);
+                if viewport == UV {
+                    Cow::Owned(annotated)
+                } else {
+                    Cow::Owned(capture_view(&annotated, viewport, frame.output_height).into_owned())
+                }
             }
             Export::Comparaison => {
-                let a = &frame.original;
-                let b = &frame.output;
+                let a = visible_image(&frame.original, viewport);
+                let b = capture_view(&frame.output, viewport, frame.output_height);
                 let mut pair = RgbaImage::from_pixel(
                     a.width() + b.width(),
                     a.height().max(b.height()),
@@ -4310,10 +4342,10 @@ impl App {
                 );
                 image::imageops::replace(&mut pair, a.as_ref(), 0, 0);
                 image::imageops::replace(&mut pair, b.as_ref(), i64::from(a.width()), 0);
-                combined = pair;
-                &combined
+                Cow::Owned(pair)
             }
         };
+        let image = image.as_ref();
         let result = if clipboard {
             copy_to_clipboard(&mut self.clipboard, image).map(|()| "Image copiée".into())
         } else {
@@ -4481,10 +4513,10 @@ impl App {
                     });
                 let display_uv = self.display_uv;
                 let size = |tex: &TextureHandle| tex.size_vec2() * display_uv.size();
-                let paint = |ui: &egui::Ui, tex: &TextureHandle, rect: Rect| {
+                let paint = |ui: &egui::Ui, tex: &TextureHandle, rect: Rect, uv: Rect| {
                     ui.painter().add(
                         egui::epaint::RectShape::filled(rect, 12, Color32::WHITE)
-                            .with_texture(tex.id(), display_uv),
+                            .with_texture(tex.id(), uv),
                     );
                     ui.painter().rect_stroke(
                         rect,
@@ -4500,63 +4532,95 @@ impl App {
                 if self.frozen {
                     if let Some(corners) = &mut self.frozen_edits.corner_draft {
                         let rect = projection::fit(area, size(&before));
-                        paint(ui, &before, rect);
+                        paint(ui, &before, rect, display_uv);
                         draw_document_handles(ui, rect, corners);
                         return;
                     }
                 }
-                let target = if comparison == Comparison::Juxtaposee {
-                    let left = Rect::from_min_max(
-                        area.min,
-                        Pos2::new(area.center().x - 4.0, area.bottom()),
-                    );
-                    let right =
-                        Rect::from_min_max(Pos2::new(area.center().x + 4.0, area.top()), area.max);
-                    paint(ui, &before, projection::fit(left, size(&before)));
-                    let rect = projection::fit(right, size(&after));
-                    paint(ui, &after, rect);
-                    rect
+                let tex = if comparison == Comparison::Originale {
+                    &before
                 } else {
-                    let tex = if comparison == Comparison::Originale {
-                        &before
-                    } else {
-                        &after
-                    };
-                    let rect = projection::fit(area, size(tex));
-                    paint(ui, tex, rect);
-                    if comparison == Comparison::Separateur {
-                        let x = rect.left() + rect.width() * self.split;
-                        let handle = if self.annotations.enabled {
-                            Rect::from_min_max(
-                                Pos2::new(x - 8.0, rect.top()),
-                                Pos2::new(x + 8.0, rect.bottom()),
-                            )
-                        } else {
-                            rect
-                        };
-                        let response = ui.interact(
-                            handle,
-                            ui.id().with("séparateur"),
-                            egui::Sense::click_and_drag(),
-                        );
-                        if let Some(p) = response.interact_pointer_pos() {
-                            self.split = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                        }
-                        let x = rect.left() + rect.width() * self.split;
-                        let clip = Rect::from_min_max(rect.min, Pos2::new(x, rect.bottom()));
-                        ui.painter().with_clip_rect(clip).image(
-                            before.id(),
-                            projection::fit(rect, size(&before)),
-                            display_uv,
-                            Color32::WHITE,
-                        );
-                        ui.painter().line_segment(
-                            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                            egui::Stroke::new(2.0_f32, Color32::WHITE),
-                        );
-                    }
-                    rect
+                    &after
                 };
+                let (target, left) = if comparison == Comparison::Juxtaposee {
+                    let center = area.center().x;
+                    let left = Rect::from_min_max(area.min, Pos2::new(center - 4.0, area.bottom()));
+                    let right = Rect::from_min_max(Pos2::new(center + 4.0, area.top()), area.max);
+                    (
+                        projection::fit(right, size(tex)),
+                        Some(projection::fit(left, size(&before))),
+                    )
+                } else {
+                    (projection::fit(area, size(tex)), None)
+                };
+                let can_pan = self.can_pan();
+                let separator = if comparison == Comparison::Separateur {
+                    let x = target.left() + target.width() * self.split;
+                    let strip = Rect::from_min_max(
+                        Pos2::new(x - 8.0, target.top()),
+                        Pos2::new(x + 8.0, target.bottom()),
+                    )
+                    .intersect(target);
+                    let handle = if self.annotations.enabled || can_pan {
+                        strip
+                    } else {
+                        target
+                    };
+                    let mut response = ui.interact(
+                        handle,
+                        ui.id().with("séparateur"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if can_pan {
+                        response =
+                            response.on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    if let Some(p) = response.interact_pointer_pos() {
+                        self.split = ((p.x - target.left()) / target.width()).clamp(0.0, 1.0);
+                    }
+                    Some(strip)
+                } else {
+                    None
+                };
+                if can_pan {
+                    let zoom = self.cfg.filters.zoom;
+                    let center = &mut self.zoom_center;
+                    if let Some(strip) = separator {
+                        let left = Rect::from_min_max(
+                            target.min,
+                            Pos2::new(strip.left(), target.bottom()),
+                        );
+                        let right =
+                            Rect::from_min_max(Pos2::new(strip.right(), target.top()), target.max);
+                        projection::pan_image(ui, left, target, "zoom-gauche", zoom, center);
+                        projection::pan_image(ui, right, target, "zoom-droite", zoom, center);
+                    } else {
+                        if let Some(left) = left {
+                            projection::pan_image(ui, left, left, "zoom-avant", zoom, center);
+                        }
+                        projection::pan_image(ui, target, target, "zoom-image", zoom, center);
+                    }
+                }
+                let visible = self.visible_uv();
+                let uv = sub_rect(display_uv, visible);
+                if let Some(left) = left {
+                    paint(ui, &before, left, uv);
+                }
+                paint(ui, tex, target, uv);
+                if separator.is_some() {
+                    let x = target.left() + target.width() * self.split;
+                    let clip = Rect::from_min_max(target.min, Pos2::new(x, target.bottom()));
+                    ui.painter().with_clip_rect(clip).image(
+                        before.id(),
+                        projection::fit(target, size(&before)),
+                        uv,
+                        Color32::WHITE,
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(x, target.top()), Pos2::new(x, target.bottom())],
+                        egui::Stroke::new(2.0_f32, Color32::WHITE),
+                    );
+                }
                 if comparison != Comparison::Juxtaposee {
                     let frame = target.expand(4.0).intersect(ui.max_rect());
                     focus_frame(ui.painter(), frame);
@@ -4578,10 +4642,14 @@ impl App {
                         ui.id().with("annotations"),
                         egui::Sense::click_and_drag(),
                     );
-                    self.annotations.interact(&response, target);
+                    self.annotations
+                        .interact(&response, projection::source_rect(target, visible));
                 }
                 if comparison != Comparison::Originale {
-                    self.annotations.paint(ui.painter(), target);
+                    self.annotations.paint(
+                        &ui.painter().with_clip_rect(target),
+                        projection::source_rect(target, visible),
+                    );
                 }
                 if let Some(reveal) = &mut self.reveal {
                     projection::reveal(ui, target, reveal);
@@ -4604,8 +4672,10 @@ impl App {
                             &after
                         };
                         ui.painter().add(
-                            egui::epaint::RectShape::filled(lens, 28, Color32::WHITE)
-                                .with_texture(tex.id(), sub_rect(display_uv, uv)),
+                            egui::epaint::RectShape::filled(lens, 28, Color32::WHITE).with_texture(
+                                tex.id(),
+                                sub_rect(sub_rect(display_uv, visible), uv),
+                            ),
                         );
                         ui.painter().rect_stroke(
                             lens,
@@ -4645,13 +4715,14 @@ impl App {
                 if start {
                     view.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                 }
+                let held = self.projection_hold.is_some();
                 projection::draw(
                     view,
                     self.projection_hold.as_ref().or(self.after.as_ref()),
-                    if self.projection_hold.is_some() {
-                        UV
-                    } else {
-                        self.display_uv
+                    Framing {
+                        texture: if held { UV } else { self.display_uv },
+                        visible: if held { UV } else { self.visible_uv() },
+                        pan: None,
                     },
                     &self.annotations,
                     self.curtain,
@@ -4750,7 +4821,7 @@ impl eframe::App for App {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let old = self.cfg.filters.clone();
+        let mut old = self.cfg.filters.clone();
         let old_engine = self.cfg.engine;
         if !self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.pane = None;
@@ -4777,11 +4848,17 @@ impl eframe::App for App {
             }
         }
         let settings = &self.cfg.filters;
-        if old.zoom != settings.zoom
-            || old.rotation_angle() != settings.rotation_angle()
+        let zoom_changed = old.zoom != settings.zoom;
+        let orientation_changed = old.rotation_angle() != settings.rotation_angle()
             || old.perspective != settings.perspective
-            || old.corners != settings.corners
-        {
+            || old.corners != settings.corners;
+        if settings.zoom <= 1.0 || orientation_changed {
+            self.zoom_center = CENTER;
+        } else if zoom_changed {
+            self.zoom_center = self.visible_uv().center();
+        }
+        old.zoom = settings.zoom;
+        if zoom_changed || orientation_changed {
             self.clear_selection();
         }
         let changed = old != self.cfg.filters || old_engine != self.cfg.engine;
@@ -4793,10 +4870,18 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         if fullscreen {
+            let visible = self.visible_uv();
+            let pan = self
+                .can_pan()
+                .then_some((&mut self.zoom_center, self.cfg.filters.zoom));
             projection::draw(
                 ctx,
                 self.after.as_ref(),
-                self.display_uv,
+                Framing {
+                    texture: self.display_uv,
+                    visible,
+                    pan,
+                },
                 &self.annotations,
                 Curtain::Image,
                 1.0,
@@ -4815,7 +4900,7 @@ impl eframe::App for App {
             self.toast(ctx);
         }
         self.projector(ctx);
-        self.persist(ctx, changed);
+        self.persist(ctx, changed || zoom_changed);
         if ctx.input(|i| i.viewport().close_requested()) {
             if let Some(dir) = &self.dir {
                 if let Err(error) = config::save(dir, &self.cfg) {
@@ -5346,12 +5431,11 @@ fn choices<T: Copy + PartialEq, const N: usize>(
         });
 }
 
-fn sub_rect(parent: Rect, child: Rect) -> Rect {
-    let point = |p: Pos2| parent.min + p.to_vec2() * parent.size();
-    Rect::from_min_max(point(child.min), point(child.max))
+fn crop_region(frame: &RgbaImage, rect: Rect) -> Option<(RgbaImage, Rect)> {
+    crop_pixels(frame, rect, 8)
 }
 
-fn crop_region(frame: &RgbaImage, rect: Rect) -> Option<(RgbaImage, Rect)> {
+fn crop_pixels(frame: &RgbaImage, rect: Rect, minimum: u32) -> Option<(RgbaImage, Rect)> {
     let (width, height) = frame.dimensions();
     let x = (rect.left().clamp(0.0, 1.0) * width as f32).floor() as u32;
     let y = (rect.top().clamp(0.0, 1.0) * height as f32).floor() as u32;
@@ -5359,7 +5443,7 @@ fn crop_region(frame: &RgbaImage, rect: Rect) -> Option<(RgbaImage, Rect)> {
     let bottom = ((rect.bottom().clamp(0.0, 1.0) * height as f32).ceil() as u32).min(height);
     let w = right.saturating_sub(x);
     let h = bottom.saturating_sub(y);
-    if w < 8 || h < 8 {
+    if w < minimum || h < minimum {
         return None;
     }
     let stride = width as usize * 4;
@@ -5378,6 +5462,26 @@ fn crop_region(frame: &RgbaImage, rect: Rect) -> Option<(RgbaImage, Rect)> {
         Pos2::new(right as f32 / width as f32, bottom as f32 / height as f32),
     );
     RgbaImage::from_raw(w, h, bytes).map(|image| (image, uv))
+}
+
+fn visible_image(frame: &RgbaImage, uv: Rect) -> Cow<'_, RgbaImage> {
+    if uv == UV {
+        return Cow::Borrowed(frame);
+    }
+    crop_pixels(frame, uv, 1).map_or(Cow::Borrowed(frame), |(cropped, _)| Cow::Owned(cropped))
+}
+
+fn capture_view(frame: &RgbaImage, uv: Rect, output_height: u32) -> Cow<'_, RgbaImage> {
+    match visible_image(frame, uv) {
+        Cow::Owned(cropped) if output_height != 0 => Cow::Owned(pipeline::geometry(
+            cropped,
+            &Settings {
+                output_height,
+                ..Settings::default()
+            },
+        )),
+        image => image,
+    }
 }
 
 fn draw_document_handles(ui: &egui::Ui, image: Rect, corners: &mut crate::perspective::Corners) {
@@ -5737,6 +5841,17 @@ fn theme(ctx: &Context, light: bool) {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn zoomed_capture_uses_the_visible_pixels() {
+        let frame = RgbaImage::from_fn(40, 24, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+        let view = projection::zoomed(2.0, Pos2::new(0.75, 0.25));
+        let cropped = capture_view(&frame, view, 0);
+        assert_eq!(cropped.dimensions(), (20, 12));
+        assert_eq!(cropped[(0, 0)], frame[(20, 0)]);
+        assert_eq!(cropped[(19, 11)], frame[(39, 11)]);
+        assert_eq!(capture_view(&frame, view, 1080).height(), 1080);
+    }
 
     #[test]
     fn zone_zoom_keeps_exact_pixels_and_maps_a_nested_selection() {
