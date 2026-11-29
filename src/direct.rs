@@ -3,6 +3,8 @@ use image::RgbaImage;
 use rayon::prelude::*;
 
 pub const PROFILE: &str = "direct-net";
+pub const FAST_AI: &str = "direct-ia-rapide";
+pub const DETAIL_AI: &str = "direct-ia-detail";
 const COLUMNS: usize = 32;
 const ROWS: usize = 24;
 const CELLS: usize = COLUMNS * ROWS;

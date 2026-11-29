@@ -1,5 +1,12 @@
 # Journal des modifications
 
+## 0.17.1
+
+- Cahier HD reprend le blanchiment et le renforcement des carreaux du mode classique.
+- Direct IA rapide et Direct IA détail traitent le flux courant avec FSRCNN et ESPCN, en adaptant la taille de calcul à la machine.
+- La palette qui s’ouvre à droite de Pause regroupe les améliorations de l’image figée.
+- La loupe pédagogique et le cache progressif ont des icônes distinctes dans la palette principale.
+
 ## 0.17.0
 
 - Cahier HD détecte et redresse la feuille. Il adapte le blanchiment à la présence d’un contour confirmé et préserve le contraste des traits fins.

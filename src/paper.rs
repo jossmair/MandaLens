@@ -78,19 +78,23 @@ pub fn protect_strokes(raw: &RgbaImage, prediction: &mut RgbaImage) {
 /// Estimate paper colour from the bright pixels in each neighbourhood. Ink and
 /// grid lines take up a small fraction of each tile and stay out of the estimate.
 pub fn improve(image: &mut RgbaImage) {
-    correct(image, 1.0);
+    correct(image, 1.0, false);
 }
 
 /// Balance uneven illumination toward the page's own brighter paper tone.
 pub fn natural(image: &mut RgbaImage) {
-    correct(image, 0.0);
+    correct(image, 0.0, false);
 }
 
 pub fn notebook(image: &mut RgbaImage, page_detected: bool) {
-    correct(image, if page_detected { 1.0 } else { 0.20 });
+    correct(image, if page_detected { 1.0 } else { 0.20 }, false);
 }
 
-fn correct(image: &mut RgbaImage, whitening: f32) {
+pub fn classic(image: &mut RgbaImage) {
+    correct(image, 1.0, true);
+}
+
+fn correct(image: &mut RgbaImage, whitening: f32, classic: bool) {
     let (width, height) = image.dimensions();
     if width == 0 || height == 0 {
         return;
@@ -190,10 +194,18 @@ fn correct(image: &mut RgbaImage, whitening: f32) {
                 }
                 let deficit = background - raw;
                 let ink = deficit.max(0.0);
-                let darkness = ink
-                    * (target / background.max(100.0)).min(2.10)
-                    * (1.02 + 0.15 * (ink / 10.0).clamp(0.0, 1.0));
-                let highlight = (-deficit).max(0.0) * 0.42;
+                let white = if classic { 255.0 } else { 247.0 };
+                let darkness = if classic {
+                    (deficit - 2.5).max(0.0) * (255.0 / background.max(90.0)) * 1.18
+                } else {
+                    ink * (target / background.max(100.0)).min(2.10)
+                        * (1.02 + 0.15 * (ink / 10.0).clamp(0.0, 1.0))
+                };
+                let highlight = if classic {
+                    0.0
+                } else {
+                    (-deficit).max(0.0) * 0.42
+                };
                 let weight = ((background - 55.0) / 35.0).clamp(0.0, 1.0);
                 for (i, channel) in pixel[..3].iter_mut().enumerate() {
                     // Remove the paper's colour cast while preserving the ink's own colour.
@@ -203,7 +215,7 @@ fn correct(image: &mut RgbaImage, whitening: f32) {
                     } else {
                         0.0
                     };
-                    let corrected = (247.0 + highlight - darkness - chroma).clamp(0.0, 255.0);
+                    let corrected = (white + highlight - darkness - chroma).clamp(0.0, 255.0);
                     let base = (f32::from(*channel) * gain).min(255.0);
                     let weight = weight * whitening;
                     *channel = (base * (1.0 - weight) + corrected * weight).round() as u8;
@@ -289,6 +301,17 @@ mod tests {
         let pencil = image[(129, 73)];
         assert!(luma(&pencil.0) + 25 < luma(&image[(129, 74)].0));
     }
+    #[test]
+    fn classic_profile_restores_the_white_point_of_the_previous_notebook() {
+        let source = RgbaImage::from_pixel(96, 64, image::Rgba([154, 153, 151, 255]));
+        let mut legacy = source.clone();
+        classic(&mut legacy);
+        let mut cautious = source;
+        notebook(&mut cautious, false);
+        assert_eq!(legacy[(48, 32)].0, [255, 255, 255, 255]);
+        assert!(cautious[(48, 32)][0] < 200);
+    }
+
     #[test]
     #[ignore = "Requiert les paires OSR préparées par scripts/prepare-osr.py"]
     fn osr_photos() {

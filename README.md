@@ -11,16 +11,16 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 &nbsp;·&nbsp; <a href="#compiler-depuis-les-sources">Code et compilation</a>
 </p>
 
-![MandaLens 0.17 sous Windows avec une feuille quadrillée redressée et le panneau A.I. ouvert.](docs/media/mandalens-cahier-hd.png)
+![MandaLens 0.17.1 avec une feuille figée, la palette IA à droite de Pause et les cinq modes A.I.](docs/media/mandalens-outils-figes.png)
 
-<sub>Capture de MandaLens sur un document de démonstration, après recadrage et correction du papier.</sub>
+<sub>La palette de l’image figée s’ouvre à droite de Pause. La loupe et le cache sont directement accessibles dans la barre principale.</sub>
 
 ### De la caméra au tableau
 
 | En classe | Dans MandaLens |
 | --- | --- |
 | Montrer une copie | Webcam, visualiseur USB, téléphone Android 12+ via Scrcpy, ou image ouverte. |
-| Clarifier le document | Direct net, **Cahier HD** pour recadrer la feuille et préserver les carreaux, **Ultra HD** pour figer et fusionner les vues stables. |
+| Clarifier le document | Direct net, **Direct IA rapide** et **Direct IA détail** pour le flux vidéo, **Cahier HD** pour retrouver des blancs clairs et des carreaux visibles, **Ultra HD** pour fusionner les vues stables. |
 | Restaurer une page | Traitement local des ombres, mise à plat des pages courbées avec UVDoc, défloutage HurrDeBlur et agrandissement neuronal. |
 | Expliquer et partager | Loupe, annotations, cache progressif, capture de zone, carrousel des captures et PDF multipage. |
 | Occuper tout l’écran | **F11** affiche l’image et ses annotations en plein écran. **Échap** revient à l’interface. |
@@ -41,7 +41,9 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 3. Ouvrez **MandaLens A.I.** et choisissez **Cahier HD** pour une copie ou un cahier. Double-cliquez sur l’image pour la copier.
 4. Dans **Options photo**, retrouvez les captures de la session et exportez-les dans un PDF.
 
-**F10** active le cache progressif. Faites glisser la poignée vers le bas pour dévoiler la correction.
+La barre de gauche donne accès à la **Loupe pédagogique** et au **Cache progressif**. **F10** ouvre aussi le cache. Faites glisser la poignée vers le bas pour dévoiler la correction.
+
+**Espace** fige l’image. La palette qui se déploie à droite de Pause permet d’éclaircir, de déflouter, de réduire le bruit, d’aplatir la page ou de l’agrandir.
 
 [Voir les mesures et les limites des traitements sur 237 documents](docs/essais-documents-0.17.md).
 
@@ -58,4 +60,3 @@ powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 Les poids ONNX et les DLL d’inférence du portable sont distribués dans le ZIP de la version. Pour reconstruire cette archive complète, copiez le contenu de `MandaLens/neural/` dans `assets/neural/` et `MandaLens/DirectML.dll` dans `assets/neural/runtime/`, puis exécutez `scripts/package.ps1`.
 
 Le code MandaLens est sous [licence MIT](LICENSE). Les composants et modèles tiers conservent leurs licences respectives. Consultez le dossier `licenses` du portable et les notices du dépôt.
-

@@ -1,4 +1,4 @@
-use image::{imageops, RgbaImage};
+use image::{imageops, GrayImage, Luma, RgbaImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -261,6 +261,73 @@ pub fn bicubic(source: &RgbaImage, model: Model) -> RgbaImage {
     )
 }
 
+/// Use the model's luminance correction at the source resolution. A smaller
+/// inference image keeps large camera frames responsive and preserves framing.
+#[derive(Default)]
+pub struct LiveDetail {
+    pixels: Option<u32>,
+}
+
+impl LiveDetail {
+    pub fn apply(
+        &mut self,
+        image: &mut RgbaImage,
+        model: Model,
+        gpu: bool,
+        intensity: u8,
+        infer: impl FnOnce(&RgbaImage) -> Result<(RgbaImage, &'static str), String>,
+    ) -> Result<Option<&'static str>, String> {
+        if image.is_empty() || intensity == 0 {
+            return Ok(None);
+        }
+        let default = match (model, gpu) {
+            (Model::Fsrcnn, true) => 16_000,
+            (Model::Fsrcnn, false) => 5_000,
+            (_, true) => 9_000,
+            (_, false) => 2_700,
+        };
+        let budget = self.pixels.unwrap_or(default).min(default);
+        let (width, height) = image.dimensions();
+        let ratio = (f64::from(budget) / (f64::from(width) * f64::from(height)))
+            .sqrt()
+            .min(1.0);
+        let small = imageops::thumbnail(
+            image,
+            (f64::from(width) * ratio).floor().max(1.0) as u32,
+            (f64::from(height) * ratio).floor().max(1.0) as u32,
+        );
+        let start = std::time::Instant::now();
+        let (prediction, provider) = infer(&small)?;
+        if start.elapsed().as_millis() > 28
+            && u64::from(small.width()) * u64::from(small.height()) > 1_000
+        {
+            self.pixels = Some((budget * 2 / 3).max(1_000));
+        }
+        let reference = bicubic(&small, model);
+        if prediction.dimensions() != reference.dimensions() {
+            return Err("Dimensions inattendues pour l’aperçu IA".into());
+        }
+        let correction = GrayImage::from_fn(prediction.width(), prediction.height(), |x, y| {
+            let delta = ((luma(&prediction[(x, y)].0) - luma(&reference[(x, y)].0)) * 255.0)
+                .round()
+                .clamp(-12.0, 12.0);
+            Luma([(128.0 + delta) as u8])
+        });
+        let correction =
+            imageops::resize(&correction, width, height, imageops::FilterType::Triangle);
+        image
+            .par_chunks_exact_mut(4)
+            .zip(correction.par_iter())
+            .for_each(|(pixel, value)| {
+                let delta = ((i16::from(*value) - 128) * i16::from(intensity)) / 100;
+                for channel in &mut pixel[..3] {
+                    *channel = (i16::from(*channel) + delta).clamp(0, 255) as u8;
+                }
+            });
+        Ok(Some(provider))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +347,33 @@ mod tests {
         let output = enhance(&input, Model::EspcnX2).unwrap();
         assert_eq!(output.dimensions(), (24, 16));
         assert_ne!(output, bicubic(&input, Model::EspcnX2));
+    }
+
+    #[test]
+    fn both_live_networks_change_the_current_frame_at_native_size() {
+        let source = RgbaImage::from_fn(320, 180, |x, y| {
+            let level = if (x + y / 5) % 37 < 5 { 60 } else { 224 };
+            image::Rgba([level, level, level, 199])
+        });
+        let mut outputs = Vec::new();
+        for model in [Model::Fsrcnn, Model::EspcnX2] {
+            let mut output = source.clone();
+            let mut run = LiveDetail::default();
+            let status = run
+                .apply(&mut output, model, false, 100, |sample| {
+                    assert!(sample.width() < source.width());
+                    enhance(sample, model)
+                        .map(|image| (image, "CPU"))
+                        .map_err(str::to_owned)
+                })
+                .unwrap();
+            assert_eq!(status, Some("CPU"));
+            assert_eq!(output.dimensions(), source.dimensions());
+            assert!(output.pixels().all(|pixel| pixel[3] == 199));
+            assert_ne!(output, source);
+            outputs.push(output);
+        }
+        assert_ne!(outputs[0], outputs[1]);
     }
 
     #[test]

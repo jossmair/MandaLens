@@ -35,6 +35,8 @@ pub enum Icon {
     UsbCable,
     UsbAuthorize,
     Fullscreen,
+    Loupe,
+    Reveal,
 }
 
 fn mark() -> &'static Option<RgbaImage> {
@@ -85,6 +87,7 @@ fn load_texture(ui: &Ui, name: impl Into<String>, pixels: &RgbaImage) -> Texture
 fn texture(ui: &Ui, icon: Icon) -> Option<TextureHandle> {
     static ATLAS: OnceLock<Option<RgbaImage>> = OnceLock::new();
     static USB_ATLAS: OnceLock<Option<RgbaImage>> = OnceLock::new();
+    static CLASS_ATLAS: OnceLock<Option<RgbaImage>> = OnceLock::new();
     static HEADER_ATLAS: OnceLock<Option<RgbaImage>> = OnceLock::new();
     let id = egui::Id::new(("mandalens-titane", icon));
     if let Some(handle) = ui.ctx().data(|data| data.get_temp::<TextureHandle>(id)) {
@@ -112,6 +115,17 @@ fn texture(ui: &Ui, icon: Icon) -> Option<TextureHandle> {
             image::load_from_memory(include_bytes!("../assets/mandalens-telephone-acier.png"))
                 .ok()?
                 .into_rgba8()
+        }
+        Icon::Loupe | Icon::Reveal => {
+            let atlas = CLASS_ATLAS
+                .get_or_init(|| {
+                    image::load_from_memory(include_bytes!("../assets/mandalens-outils-classe.png"))
+                        .ok()
+                        .map(image::DynamicImage::into_rgba8)
+                })
+                .as_ref()?;
+            let x = (index - Icon::Loupe as u32) * 80;
+            imageops::crop_imm(atlas, x, 0, 80, 80).to_image()
         }
         Icon::Ai | Icon::Fullscreen | Icon::ImageSettings => {
             let atlas = HEADER_ATLAS

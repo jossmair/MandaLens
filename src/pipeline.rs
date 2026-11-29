@@ -28,6 +28,7 @@ pub enum Threshold {
 #[serde(default)]
 pub struct Settings {
     pub student_paper: bool,
+    pub classic_paper: bool,
     pub auto_document: bool,
     pub intensity: u8,
     pub fusion_frames: u32,
@@ -81,6 +82,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             student_paper: false,
+            classic_paper: false,
             auto_document: true,
             intensity: 100,
             fusion_frames: 0,
@@ -164,6 +166,23 @@ pub fn profile(id: &str) -> Option<Settings> {
         "original" => Settings::default(),
         crate::direct::PROFILE => Settings {
             direct_net: true,
+            ..Settings::default()
+        },
+        crate::direct::FAST_AI | crate::direct::DETAIL_AI => Settings {
+            direct_net: true,
+            neural_live: true,
+            neural_model: if id == crate::direct::FAST_AI {
+                crate::sr::Model::Fsrcnn
+            } else {
+                crate::sr::Model::EspcnX2
+            },
+            ..Settings::default()
+        },
+        "hd-paper" => Settings {
+            student_paper: true,
+            classic_paper: true,
+            grid_strength: 20,
+            fusion_frames: 4,
             ..Settings::default()
         },
         "mandapaper" => Settings {
@@ -299,21 +318,24 @@ impl Pipeline {
     ) -> (RgbaImage, bool, Option<String>) {
         let settings;
         let mut page_detected = false;
-        let (mut out, s) =
-            if s.student_paper && s.perspective && s.corners != crate::perspective::FRAME {
-                if let Some(rectified) = crate::perspective::rectify(src, s.corners) {
-                    page_detected = true;
-                    settings = Settings {
-                        perspective: false,
-                        ..s.clone()
-                    };
-                    (rectified, &settings)
-                } else {
-                    (src.clone(), s)
-                }
+        let (mut out, s) = if s.student_paper
+            && !s.classic_paper
+            && s.perspective
+            && s.corners != crate::perspective::FRAME
+        {
+            if let Some(rectified) = crate::perspective::rectify(src, s.corners) {
+                page_detected = true;
+                settings = Settings {
+                    perspective: false,
+                    ..s.clone()
+                };
+                (rectified, &settings)
             } else {
                 (src.clone(), s)
-            };
+            }
+        } else {
+            (src.clone(), s)
+        };
         self.exposure_stabilizer.apply(&mut out, s.anti_flicker);
         self.fusion.apply(&mut out, s.temporal);
         self.prepare(&mut out, s);
@@ -321,7 +343,11 @@ impl Pipeline {
             self.direct.apply(&mut out);
         }
         if s.student_paper {
-            crate::paper::notebook(&mut out, page_detected || s.paper_style == 3);
+            if s.classic_paper {
+                crate::paper::classic(&mut out);
+            } else {
+                crate::paper::notebook(&mut out, page_detected || s.paper_style == 3);
+            }
             crate::paper::grid(&mut out, s.grid_strength);
         } else if s.natural_paper {
             crate::paper::natural(&mut out);

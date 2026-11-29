@@ -53,7 +53,7 @@ enum Pane {
 
 const COMPACT_COMMAND_HEIGHT: f32 = 42.0;
 
-const QUALITY_MODES: [(&str, &str, &str, Icon); 3] = [
+const QUALITY_MODES: [(&str, &str, &str, Icon); 5] = [
     (
         DIRECT_PROFILE,
         "Direct net",
@@ -61,9 +61,21 @@ const QUALITY_MODES: [(&str, &str, &str, Icon); 3] = [
         Icon::Live,
     ),
     (
+        direct::FAST_AI,
+        "Direct IA rapide",
+        "Renforce les contours, même sur un PC modeste.",
+        Icon::Engine,
+    ),
+    (
+        direct::DETAIL_AI,
+        "Direct IA détail",
+        "Affine les petits traits pendant le direct.",
+        Icon::Resolution,
+    ),
+    (
         "hd-paper",
         "Cahier HD",
-        "Éclaircit le papier et préserve les traits fins.",
+        "Papier blanc, encre et carreaux bien visibles.",
         Icon::Document,
     ),
     (
@@ -90,9 +102,9 @@ fn change_quality_profile(config: &mut Config, clicked: &str) {
         auto_document: old.auto_document,
         corners: old.corners,
         anti_flicker: old.anti_flicker,
-        direct_net: next == DIRECT_PROFILE,
+        student_paper: next == "hd-ultra" || next == "hd-paper",
+        classic_paper: next == "hd-paper",
         grid_strength: if next == "hd-paper" { 20 } else { 0 },
-        student_paper: matches!(next, "hd-paper" | "hd-ultra"),
         fusion_frames: match next {
             "hd-paper" => 4,
             "hd-ultra" => config
@@ -101,13 +113,16 @@ fn change_quality_profile(config: &mut Config, clicked: &str) {
                 .unwrap_or(8),
             _ => 0,
         },
-        ..Default::default()
+        ..pipeline::profile(next).unwrap_or_default()
     };
     config.profile = next.into();
     config.comparison = Comparison::Amelioree;
 }
 
 fn migrate_quality_profile(config: &mut Config) {
+    if config.profile == "hd-paper" {
+        config.filters.classic_paper = true;
+    }
     let canonical = direct::canonical_profile(&config.profile);
     if canonical != config.profile {
         config.profile = canonical.into();
@@ -117,6 +132,64 @@ fn migrate_quality_profile(config: &mut Config) {
         config.filters.engine_mode = crate::engine::Mode::Manuel;
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrozenTool {
+    Polish,
+    Deblur,
+    Denoise,
+    Flatten,
+    Upscale,
+}
+
+impl FrozenTool {
+    fn model(self) -> crate::restoration::Model {
+        use crate::restoration::Model;
+        match self {
+            Self::Polish => Model::Aucun,
+            Self::Deblur => Model::HurrDeblur,
+            Self::Denoise => Model::DocumentDenoise,
+            Self::Flatten => Model::UvDoc,
+            Self::Upscale => Model::Span,
+        }
+    }
+
+    fn apply(self, settings: &mut Settings) {
+        if self == Self::Polish {
+            return;
+        }
+        settings.engine_mode = crate::engine::Mode::Manuel;
+        if self == Self::Upscale {
+            settings.neural_model = crate::sr::Model::Span;
+            settings.neural = false;
+            settings.threshold = Threshold::Aucun;
+            settings.output_height = 0;
+            settings.upscale = 1.0;
+        } else {
+            settings.restoration = self.model();
+        }
+    }
+}
+
+const FROZEN_TOOLS: [(FrozenTool, Icon, &str); 5] = [
+    (FrozenTool::Polish, Icon::Engine, "Éclaircir et affiner"),
+    (
+        FrozenTool::Deblur,
+        Icon::Fusion,
+        "Déflouter les traits · IA",
+    ),
+    (
+        FrozenTool::Denoise,
+        Icon::ImageSettings,
+        "Nettoyer le bruit du papier · IA",
+    ),
+    (
+        FrozenTool::Flatten,
+        Icon::Crop,
+        "Aplatir une page courbée · IA",
+    ),
+    (FrozenTool::Upscale, Icon::Resolution, "Agrandir ×2 · IA"),
+];
 
 enum Discovery {
     Cameras(Result<Vec<Camera>, String>),
@@ -136,6 +209,7 @@ struct Work {
     finish_ultra: bool,
     held_views: u32,
     enhance_frozen: bool,
+    adaptive_neural: bool,
     stream: u64,
     received: Instant,
 }
@@ -203,7 +277,7 @@ pub struct App {
     after: Option<TextureHandle>,
     pending: bool,
     frozen: bool,
-    frozen_enhancement: bool,
+    frozen_tool: Option<FrozenTool>,
     test: Option<PathBuf>,
     split: f32,
     fullscreen: bool,
@@ -288,6 +362,7 @@ impl App {
             let mut mean_ms = 0.0_f32;
             let mut limited = false;
             let mut blocked_live = None;
+            let mut live = crate::sr::LiveDetail::default();
             while let Ok(work) = jobs.recv() {
                 let source = (work.generation, work.stream);
                 if generation != Some(source) {
@@ -299,6 +374,7 @@ impl App {
                     generation = Some(source);
                     limited = false;
                     blocked_live = None;
+                    live = Default::default();
                     mean_ms = 0.0;
                 }
                 let start = Instant::now();
@@ -348,7 +424,10 @@ impl App {
                     }
                     (Arc::clone(&work.source), work.held_views.max(1))
                 };
-                if settings.student_paper && settings.auto_document && !settings.perspective {
+                let auto_crop =
+                    settings.student_paper && settings.auto_document && !settings.perspective;
+                let classic_still = work.still && !work.finish_ultra && settings.fusion_frames > 0;
+                if auto_crop && (!settings.classic_paper || classic_still) {
                     let corners = if work.still {
                         crate::perspective::detect(&work.raw)
                     } else {
@@ -448,6 +527,29 @@ impl App {
                     Some(
                         "Sélectionne la sortie native, sans seuillage ni agrandissement classique"
                             .into(),
+                    )
+                } else if work.adaptive_neural
+                    && settings.neural_live
+                    && matches!(
+                        selected,
+                        crate::sr::Model::Fsrcnn | crate::sr::Model::EspcnX2
+                    )
+                {
+                    let gpu_available = network_gpu.is_some();
+                    Some(
+                        match live.apply(
+                            &mut output,
+                            selected,
+                            gpu_available,
+                            settings.intensity,
+                            |sample| upscale(sample, selected, network_gpu),
+                        ) {
+                            Ok(Some(backend)) => {
+                                format!("{} · {backend} · définition caméra", selected.name())
+                            }
+                            Ok(None) => "Amélioration à 0 %".into(),
+                            Err(error) => format!("{} · {error}", selected.name()),
+                        },
                     )
                 } else if !work.still
                     && (!settings.neural_live
@@ -617,7 +719,7 @@ impl App {
             after: None,
             pending: false,
             frozen: false,
-            frozen_enhancement: false,
+            frozen_tool: None,
             test: None,
             split: 0.5,
             fullscreen: opts.fullscreen,
@@ -785,6 +887,18 @@ impl App {
                     self.samples.clear();
                     self.samples.push(Arc::clone(&result.original));
                 }
+                if self.frozen {
+                    if let Some(tool) = self.frozen_tool {
+                        self.notice = if tool == FrozenTool::Polish {
+                            "Image figée améliorée".into()
+                        } else {
+                            result
+                                .model
+                                .clone()
+                                .unwrap_or_else(|| "Image traitée".into())
+                        };
+                    }
+                }
                 self.output = Some(result);
                 self.presented += 1;
             }
@@ -894,6 +1008,11 @@ impl App {
                     .held
                     .as_ref()
                     .filter(|(image, _)| image.dimensions() == source.dimensions());
+                let frozen_tool = self.frozen.then_some(self.frozen_tool).flatten();
+                let mut filters = self.cfg.filters.clone();
+                if let Some(tool) = frozen_tool {
+                    tool.apply(&mut filters);
+                }
                 let work = Work {
                     generation: self.generation,
                     samples: if finish_ultra {
@@ -903,13 +1022,18 @@ impl App {
                     },
                     raw: Arc::clone(source),
                     source: held.map_or_else(|| Arc::clone(source), |(image, _)| Arc::clone(image)),
-                    settings: self.cfg.filters.clone(),
+                    settings: filters,
                     engine: self.cfg.engine,
                     still,
                     capture_ultra: self.burst.is_some(),
                     finish_ultra,
                     held_views: held.map_or(0, |(_, views)| *views),
-                    enhance_frozen: self.frozen && self.frozen_enhancement,
+                    enhance_frozen: frozen_tool == Some(FrozenTool::Polish),
+                    adaptive_neural: frozen_tool != Some(FrozenTool::Upscale)
+                        && matches!(
+                            self.cfg.profile.as_str(),
+                            direct::FAST_AI | direct::DETAIL_AI
+                        ),
                     stream: self.stream,
                     received: *received,
                 };
@@ -946,7 +1070,7 @@ impl App {
         self.generation = self.generation.wrapping_add(1);
         self.samples.clear();
         self.held = None;
-        self.frozen_enhancement = false;
+        self.frozen_tool = None;
         self.cfg.comparison = Comparison::Amelioree;
         if self.wanted && !self.frozen {
             self.burst = Some(crate::ultra::Burst::new(target, Instant::now()));
@@ -996,7 +1120,7 @@ impl App {
     }
 
     fn reset_source(&mut self) {
-        self.frozen_enhancement = false;
+        self.frozen_tool = None;
         self.clear_selection();
         self.burst = None;
         self.held = None;
@@ -1101,9 +1225,10 @@ impl App {
             self.frozen = !self.frozen;
             if !self.frozen {
                 self.return_text_document();
-                if std::mem::take(&mut self.frozen_enhancement) {
+                if self.frozen_tool.take().is_some() {
                     self.generation = self.generation.wrapping_add(1);
                     self.pending = !self.wanted;
+                    self.notice.clear();
                 }
             }
             if (self.frozen && self.cfg.profile == "hd-ultra")
@@ -1142,7 +1267,7 @@ impl App {
             self.toggle_pane(Pane::Advanced);
         }
         if pressed(Key::F10) && self.output.is_some() {
-            self.reveal = self.reveal.is_none().then_some(0.0);
+            self.toggle_reveal();
         }
         if let Some(reveal) = &mut self.reveal {
             if pressed(Key::ArrowDown) {
@@ -1176,6 +1301,13 @@ impl App {
                 self.cfg.filters.zoom =
                     (self.cfg.filters.zoom * (scroll * 0.002).exp()).clamp(1.0, 5.0);
             }
+        }
+    }
+
+    fn toggle_reveal(&mut self) {
+        self.reveal = self.reveal.is_none().then_some(0.0);
+        if self.reveal.is_some() {
+            self.loupe = false;
         }
     }
 
@@ -1376,6 +1508,7 @@ impl App {
 
     fn tools_sidebar(&mut self, ctx: &Context) {
         let collapsed = self.cfg.rail_collapsed;
+        let mut anchor = None;
         tools_column(ctx, |ui| {
             chrome(ctx, 4, 5)
                 .fill(backdrop_panel_fill(ctx))
@@ -1407,16 +1540,20 @@ impl App {
                                 .scroll_bar_visibility(
                                     egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                                 )
-                                .show(ui, |ui| self.tools_actions(ui));
+                                .show(ui, |ui| {
+                                    anchor = self.tools_actions(ui);
+                                });
                             ui.separator();
                             zoom_control(ui, &mut self.cfg.filters.zoom, self.output.is_some());
                         });
                     });
                 });
         });
+        self.frozen_tools(ctx, anchor.filter(|_| !self.cfg.rail_collapsed));
     }
 
-    fn tools_actions(&mut self, ui: &mut egui::Ui) {
+    fn tools_actions(&mut self, ui: &mut egui::Ui) -> Option<Rect> {
+        let mut pause = None;
         let ready = self.output.is_some();
         for (icon, label, enabled, selected) in [
             (
@@ -1451,10 +1588,10 @@ impl App {
                 self.cfg.comparison != Comparison::Amelioree,
             ),
             (Icon::Pen, "Annoter", ready, self.annotations.enabled),
-            (Icon::Resolution, "Loupe pédagogique", ready, self.loupe),
+            (Icon::Loupe, "Loupe pédagogique", ready, self.loupe),
             (
-                Icon::Live,
-                "Dévoiler une correction · F10",
+                Icon::Reveal,
+                "Cache progressif · F10",
                 ready,
                 self.reveal.is_some(),
             ),
@@ -1462,7 +1599,11 @@ impl App {
             if matches!(icon, Icon::Crop) {
                 ui.separator();
             }
-            if icons::button(ui, icon, label, enabled, selected).clicked() {
+            let button = icons::button(ui, icon, label, enabled, selected);
+            if matches!(icon, Icon::Pause) && ui.clip_rect().contains(button.rect.center()) {
+                pause = Some(button.rect);
+            }
+            if button.clicked() {
                 match icon {
                     Icon::Screen => self.toggle_pane(Pane::Source),
                     Icon::Folder => self.open_local_image(),
@@ -1475,10 +1616,13 @@ impl App {
                         self.clear_selection();
                     }
                     Icon::Compare => self.toggle_comparison(),
-                    Icon::Resolution => self.loupe = !self.loupe,
-                    Icon::Live => {
-                        self.reveal = self.reveal.is_none().then_some(0.0);
+                    Icon::Loupe => {
+                        self.loupe = !self.loupe;
+                        if self.loupe {
+                            self.reveal = None;
+                        }
                     }
+                    Icon::Reveal => self.toggle_reveal(),
                     Icon::Pen => {
                         self.selecting = false;
                         self.annotations.enabled = !self.annotations.enabled;
@@ -1486,34 +1630,72 @@ impl App {
                     _ => unreachable!(),
                 }
             }
-            if matches!(icon, Icon::Pause) {
-                self.frozen_enhancement_button(ui);
-            }
         }
+        pause
     }
 
-    fn frozen_enhancement_button(&mut self, ui: &mut egui::Ui) {
-        let available = self.frozen && self.output.is_some();
-        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            ui.id().with("amélioration-image-figée"),
-            false,
-        );
-        state.set_open(available);
-        state.show_body_unindented(ui, |ui| {
-            let label = if self.frozen_enhancement {
-                "Retirer l’amélioration"
-            } else {
-                "Améliorer l’image figée · Netteté et blancs"
-            };
-            if icons::button(ui, Icon::Engine, label, available, self.frozen_enhancement).clicked()
-            {
-                self.frozen_enhancement = !self.frozen_enhancement;
-                self.cfg.comparison = Comparison::Amelioree;
-                self.generation = self.generation.wrapping_add(1);
-                self.pending = true;
-            }
-        });
+    fn frozen_tools(&mut self, ctx: &Context, anchor: Option<Rect>) {
+        let visible = self.frozen && self.output.is_some() && anchor.is_some();
+        let id = egui::Id::new("palette-image-figee");
+        let progress =
+            ctx.animate_bool_with_time_and_easing(id, visible, 0.22, |t| 1.0 - (1.0 - t).powi(3));
+        if visible {
+            ctx.data_mut(|data| data.insert_temp(id, anchor));
+        }
+        let Some(anchor) = ctx.data(|data| data.get_temp::<Option<Rect>>(id)).flatten() else {
+            return;
+        };
+        if progress <= 0.0 {
+            return;
+        }
+
+        let bounds = ctx.available_rect();
+        let left = anchor.right() + 9.0;
+        let height = 216.0_f32.min((bounds.height() - 10.0).max(1.0));
+        let top = anchor
+            .top()
+            .min(bounds.bottom() - height - 5.0)
+            .max(bounds.top());
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(left - 44.0 * (1.0 - progress), top))
+            .interactable(visible)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(
+                    ui.clip_rect()
+                        .intersect(Rect::from_min_max(Pos2::new(left - 2.0, top), bounds.max)),
+                );
+                ui.set_opacity(progress);
+                chrome(ctx, 5, 5).corner_radius(15).show(ui, |ui| {
+                    ui.set_max_width(40.0);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    egui::ScrollArea::vertical()
+                        .max_height((height - 10.0).max(1.0))
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.set_min_width(39.0);
+                            for (tool, icon, label) in FROZEN_TOOLS {
+                                let installed =
+                                    tool == FrozenTool::Polish || tool.model().installed();
+                                let selected = self.frozen_tool == Some(tool);
+                                if icons::button(ui, icon, label, visible && installed, selected)
+                                    .clicked()
+                                {
+                                    self.frozen_tool = (!selected).then_some(tool);
+                                    self.return_text_document();
+                                    self.cfg.comparison = Comparison::Amelioree;
+                                    self.generation = self.generation.wrapping_add(1);
+                                    self.pending = self.last.is_some();
+                                    self.notice = if selected {
+                                        "Retour à l’image figée".into()
+                                    } else {
+                                        format!("{label} · calcul en cours…")
+                                    };
+                                }
+                            }
+                        });
+                });
+            });
     }
 
     fn sidebar(&mut self, ctx: &Context) {
@@ -1764,7 +1946,7 @@ impl App {
                 self.burst = None;
                 self.generation = self.generation.wrapping_add(1);
                 change_quality_profile(&mut self.cfg, id);
-                self.frozen_enhancement = false;
+                self.frozen_tool = None;
                 match self.cfg.profile.as_str() {
                     "hd-ultra" => self.start_ultra_capture(),
                     "original" => {
@@ -1781,6 +1963,19 @@ impl App {
             }
             ui.add_space(4.);
         }
+        if matches!(
+            self.cfg.profile.as_str(),
+            direct::FAST_AI | direct::DETAIL_AI
+        ) {
+            if let Some(status) = self
+                .output
+                .as_ref()
+                .filter(|frame| frame.generation == self.generation)
+                .and_then(|frame| frame.model.as_deref())
+            {
+                ui.small(status);
+            }
+        }
         ui.add_space(9.0);
         percent_slider(
             ui,
@@ -1788,7 +1983,7 @@ impl App {
             0..=100,
             "Intensité de l’amélioration",
         );
-        if self.cfg.filters.student_paper {
+        if self.cfg.filters.student_paper && !self.cfg.filters.classic_paper {
             ui.checkbox(
                 &mut self.cfg.filters.auto_document,
                 "Recadrer la feuille automatiquement",
@@ -2887,7 +3082,7 @@ impl App {
             self.burst = None;
             self.samples.clear();
             self.frozen = false;
-            self.frozen_enhancement = false;
+            self.frozen_tool = None;
             self.generation = self.generation.wrapping_add(1);
             self.pending = false;
             self.rate_sample = (Instant::now(), 0, self.presented);
@@ -3087,7 +3282,7 @@ impl App {
                 .map_or_else(String::new, Mode::label);
             if self.wanted && !self.using_phone {
                 self.frozen = false;
-                self.frozen_enhancement = false;
+                self.frozen_tool = None;
                 self.clear_selection();
                 if let Some(worker) = &self.capture {
                     worker.stop();
@@ -4752,6 +4947,46 @@ mod layout_tests {
             change_quality_profile(&mut cfg, id);
             assert_eq!(cfg.profile, id);
         }
+    }
+
+    #[test]
+    fn quality_presets_load_classic_paper_and_two_distinct_live_models() {
+        let mut saved = Config {
+            profile: "hd-paper".into(),
+            filters: Settings {
+                student_paper: true,
+                intensity: 72,
+                grid_strength: 31,
+                ..Settings::default()
+            },
+            ..Config::default()
+        };
+        migrate_quality_profile(&mut saved);
+        assert!(saved.filters.classic_paper && saved.filters.student_paper);
+        assert_eq!(saved.filters.intensity, 72);
+        assert_eq!(saved.filters.grid_strength, 31);
+        for (id, model) in [
+            (direct::FAST_AI, crate::sr::Model::Fsrcnn),
+            (direct::DETAIL_AI, crate::sr::Model::EspcnX2),
+        ] {
+            change_quality_profile(&mut saved, id);
+            assert_eq!(saved.filters.neural_model, model);
+            assert!(saved.filters.direct_net && saved.filters.neural_live);
+            assert!(!saved.filters.classic_paper);
+        }
+    }
+
+    #[test]
+    fn frozen_tool_uses_a_copy_of_the_live_settings() {
+        let settings = pipeline::profile(direct::FAST_AI).unwrap();
+        let mut frozen = settings.clone();
+        FrozenTool::Upscale.apply(&mut frozen);
+        assert_eq!(frozen.neural_model, crate::sr::Model::Span);
+        assert_eq!(settings.neural_model, crate::sr::Model::Fsrcnn);
+        let mut frozen = settings.clone();
+        FrozenTool::Deblur.apply(&mut frozen);
+        assert_eq!(frozen.restoration, crate::restoration::Model::HurrDeblur);
+        assert_eq!(settings.restoration, crate::restoration::Model::Aucun);
     }
 
     #[test]
