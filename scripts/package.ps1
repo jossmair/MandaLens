@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Offline, [switch]$Extensions)
+param([switch]$Offline, [switch]$Extensions, [switch]$Handwriting)
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
@@ -71,11 +71,18 @@ try {
         $zip.Dispose()
     }
     Get-FileHash -Algorithm SHA256 -LiteralPath $archive
+    $optionalPacks = [ordered]@{}
     if ($Extensions) {
-        $extensionArchive = Join-Path (Resolve-Path 'dist').Path "MandaLens-$($package.version)-extensions-$stamp.zip"
+        $optionalPacks['extensions'] = @('ocr/formula.onnx','ocr/formula-tokenizer.json','ocr/PaddleOCR-LICENSE.txt','ocr/PROVENANCE.txt','neural/uvdoc.onnx','neural/uvdoc-original-license.txt','neural/uvdoc-onnx-license.txt')
+    }
+    if ($Handwriting) {
+        $optionalPacks['manuscrit'] = @('ocr/handwriting-rec.onnx','ocr/handwriting-dictionary.txt','ocr/handwriting-LICENSE.txt','ocr/handwriting-NOTICE.txt','ocr/handwriting-MODEL_CARD.md')
+    }
+    foreach ($pack in $optionalPacks.GetEnumerator()) {
+        $extensionArchive = Join-Path (Resolve-Path 'dist').Path "MandaLens-$($package.version)-$($pack.Key)-$stamp.zip"
         $zip = [IO.Compression.ZipFile]::Open($extensionArchive,[IO.Compression.ZipArchiveMode]::Create)
         try {
-            foreach ($name in @('ocr/formula.onnx','ocr/formula-tokenizer.json','ocr/PaddleOCR-LICENSE.txt','ocr/PROVENANCE.txt','neural/uvdoc.onnx','neural/uvdoc-original-license.txt','neural/uvdoc-onnx-license.txt')) {
+            foreach ($name in $pack.Value) {
                 $file = (Get-Item -LiteralPath "assets/$name").FullName
                 [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$file,"MandaLens/$name",[IO.Compression.CompressionLevel]::Fastest)
             }

@@ -115,29 +115,10 @@ fn toolbar_catalogue() -> &'static [ToolbarButton] {
                 action: Action::Standard(icon),
             }));
         }
-        const FROZEN_IDS: [&str; 16] = [
-            "polish",
-            "paper",
-            "shadows",
-            "contrast",
-            "straighten",
-            "flatten",
-            "angle",
-            "upscale",
-            "deblur",
-            "denoise",
-            "grayscale",
-            "reset-edits",
-            "ocr",
-            "formula",
-            "zone-zoom",
-            "zone-restore",
-        ];
         buttons.extend(
-            FROZEN_IDS
+            FROZEN_TOOLS
                 .into_iter()
-                .zip(FROZEN_TOOLS.into_iter().flatten())
-                .map(|(id, (tool, _, label))| ToolbarButton {
+                .map(|(id, tool, _, label)| ToolbarButton {
                     id,
                     label,
                     home: Bar::Frozen,
@@ -275,6 +256,7 @@ enum FrozenTool {
     Grayscale,
     Reset,
     Ocr,
+    Handwriting,
     Math,
     RegionUpscale,
     RegionRestore,
@@ -283,6 +265,7 @@ enum FrozenTool {
 #[derive(Clone, Copy)]
 enum RegionAction {
     Text,
+    Handwriting,
     Formula,
     Upscale,
     Restore,
@@ -360,6 +343,7 @@ impl FrozenTool {
             | Self::Angle
             | Self::Reset
             | Self::Ocr
+            | Self::Handwriting
             | Self::Math
             | Self::RegionUpscale
             | Self::RegionRestore => {}
@@ -392,79 +376,109 @@ impl FrozenEdits {
     }
 }
 
-const FROZEN_TOOLS: [[(FrozenTool, Icon, &str); 4]; 4] = [
-    [
-        (
-            FrozenTool::Polish,
-            Icon::FrozenPolish,
-            "Éclaircir et affiner",
-        ),
-        (FrozenTool::Paper, Icon::FrozenPaper, "Blanchir le papier"),
-        (
-            FrozenTool::Shadows,
-            Icon::FrozenShadows,
-            "Atténuer les ombres",
-        ),
-        (
-            FrozenTool::Contrast,
-            Icon::FrozenContrast,
-            "Relever le contraste",
-        ),
-    ],
-    [
-        (
-            FrozenTool::Straighten,
-            Icon::FrozenStraighten,
-            "Redresser et recadrer la feuille",
-        ),
-        (
-            FrozenTool::Flatten,
-            Icon::FrozenFlatten,
-            "Aplatir une page courbée · IA",
-        ),
-        (
-            FrozenTool::Angle,
-            Icon::FrozenAngle,
-            "Tourner au degré près",
-        ),
-        (FrozenTool::Upscale, Icon::FrozenUpscale, "Agrandir ×2 · IA"),
-    ],
-    [
-        (
-            FrozenTool::Deblur,
-            Icon::FrozenDeblur,
-            "Déflouter les traits · IA",
-        ),
-        (
-            FrozenTool::Denoise,
-            Icon::FrozenDenoise,
-            "Nettoyer le bruit du papier · IA",
-        ),
-        (
-            FrozenTool::Grayscale,
-            Icon::FrozenGrayscale,
-            "Passer en niveaux de gris",
-        ),
-        (
-            FrozenTool::Reset,
-            Icon::FrozenReset,
-            "Annuler les retouches de l’image figée",
-        ),
-    ],
-    [
-        (FrozenTool::Ocr, Icon::TextWord, "Lire le texte · OCR"),
-        (FrozenTool::Math, Icon::Document, "Lire une formule · LaTeX"),
-        (
-            FrozenTool::RegionUpscale,
-            Icon::Resolution,
-            "Agrandir une zone",
-        ),
-        (
-            FrozenTool::RegionRestore,
-            Icon::ImageSettings,
-            "Améliorer une zone · IA",
-        ),
-    ],
+const FROZEN_TOOLS: [(&str, FrozenTool, Icon, &str); 17] = [
+    (
+        "polish",
+        FrozenTool::Polish,
+        Icon::FrozenPolish,
+        "Éclaircir et affiner",
+    ),
+    (
+        "paper",
+        FrozenTool::Paper,
+        Icon::FrozenPaper,
+        "Blanchir le papier",
+    ),
+    (
+        "shadows",
+        FrozenTool::Shadows,
+        Icon::FrozenShadows,
+        "Atténuer les ombres",
+    ),
+    (
+        "contrast",
+        FrozenTool::Contrast,
+        Icon::FrozenContrast,
+        "Relever le contraste",
+    ),
+    (
+        "straighten",
+        FrozenTool::Straighten,
+        Icon::FrozenStraighten,
+        "Redresser et recadrer la feuille",
+    ),
+    (
+        "flatten",
+        FrozenTool::Flatten,
+        Icon::FrozenFlatten,
+        "Aplatir une page courbée · IA",
+    ),
+    (
+        "angle",
+        FrozenTool::Angle,
+        Icon::FrozenAngle,
+        "Tourner au degré près",
+    ),
+    (
+        "upscale",
+        FrozenTool::Upscale,
+        Icon::FrozenUpscale,
+        "Agrandir ×2 · IA",
+    ),
+    (
+        "deblur",
+        FrozenTool::Deblur,
+        Icon::FrozenDeblur,
+        "Déflouter les traits · IA",
+    ),
+    (
+        "denoise",
+        FrozenTool::Denoise,
+        Icon::FrozenDenoise,
+        "Nettoyer le bruit du papier · IA",
+    ),
+    (
+        "grayscale",
+        FrozenTool::Grayscale,
+        Icon::FrozenGrayscale,
+        "Passer en niveaux de gris",
+    ),
+    (
+        "reset-edits",
+        FrozenTool::Reset,
+        Icon::FrozenReset,
+        "Annuler les retouches de l’image figée",
+    ),
+    (
+        "ocr",
+        FrozenTool::Ocr,
+        Icon::TextWord,
+        "Lire le texte · OCR",
+    ),
+    (
+        "handwriting",
+        FrozenTool::Handwriting,
+        Icon::Handwriting,
+        "Lire l’écriture manuscrite",
+    ),
+    (
+        "formula",
+        FrozenTool::Math,
+        Icon::Document,
+        "Lire une formule · LaTeX",
+    ),
+    (
+        "zone-zoom",
+        FrozenTool::RegionUpscale,
+        Icon::Resolution,
+        "Agrandir une zone",
+    ),
+    (
+        "zone-restore",
+        FrozenTool::RegionRestore,
+        Icon::ImageSettings,
+        "Améliorer une zone · IA",
+    ),
 ];
 
 enum Discovery {
@@ -628,7 +642,16 @@ impl App {
             cfg.filters.restoration = crate::restoration::Model::Aucun;
         }
         let add_mask = !cfg.toolbars.iter().any(|entry| entry.id == "focus-mask");
+        let add_handwriting = !cfg.toolbars.iter().any(|entry| entry.id == "handwriting");
         toolbars::reconcile(&mut cfg.toolbars, toolbar_catalogue());
+        if add_handwriting {
+            toolbars::move_button(
+                &mut cfg.toolbars,
+                "handwriting",
+                Bar::Frozen,
+                Some("formula"),
+            );
+        }
         if !cfg.compact_frozen_layout {
             compact_frozen_layout(&mut cfg.toolbars);
             cfg.compact_frozen_layout = true;
@@ -2102,6 +2125,7 @@ impl App {
             })
             .filter(|button| match button.action {
                 Action::Frozen(FrozenTool::Math) => ocr::available(ocr::Mode::Formula),
+                Action::Frozen(FrozenTool::Handwriting) => ocr::available(ocr::Mode::Handwriting),
                 Action::Frozen(tool) => {
                     let model = tool.model();
                     model == crate::restoration::Model::Aucun || model.installed()
@@ -2289,22 +2313,25 @@ impl App {
     }
 
     fn frozen_button(&mut self, ui: &mut egui::Ui, tool: FrozenTool, side: f32) {
-        let &(_, icon, label) = FROZEN_TOOLS
+        let &(_, _, icon, label) = FROZEN_TOOLS
             .iter()
-            .flatten()
-            .find(|(choice, _, _)| *choice == tool)
+            .find(|(_, choice, _, _)| *choice == tool)
             .expect("Outil figé référencé");
         let runtime_installed = crate::restoration::runtime_installed();
         let model = tool.model();
         let installed = match tool {
             FrozenTool::RegionRestore => crate::restoration::Model::HurrDeblur.installed(),
             FrozenTool::Math => ocr::available(ocr::Mode::Formula),
+            FrozenTool::Handwriting => ocr::available(ocr::Mode::Handwriting),
             FrozenTool::Ocr => {
                 ocr::available(ocr::Mode::Text) || ocr::available(ocr::Mode::Formula)
             }
             _ => model == crate::restoration::Model::Aucun || model.installed(),
         };
-        let uses_ocr = matches!(tool, FrozenTool::Ocr | FrozenTool::Math);
+        let uses_ocr = matches!(
+            tool,
+            FrozenTool::Ocr | FrozenTool::Handwriting | FrozenTool::Math
+        );
         let needs_runtime = uses_ocr
             || model != crate::restoration::Model::Aucun
             || tool == FrozenTool::RegionRestore;
@@ -2422,6 +2449,7 @@ impl App {
                 self.pane = Some(Pane::Ocr);
                 self.last_pane = Pane::Ocr;
             }
+            FrozenTool::Handwriting => self.start_frozen_region(RegionAction::Handwriting),
             FrozenTool::Math => self.start_frozen_region(RegionAction::Formula),
             FrozenTool::RegionUpscale => self.start_frozen_region(RegionAction::Upscale),
             FrozenTool::RegionRestore => self.start_frozen_region(RegionAction::Restore),
@@ -3688,7 +3716,7 @@ impl App {
                         SettingsPage::System => self.system_settings(ctx, ui),
                     });
             });
-        self.settings_open = open;
+        self.settings_open &= open;
     }
 
     fn system_settings(&mut self, ctx: &Context, ui: &mut egui::Ui) {
@@ -4352,6 +4380,25 @@ impl App {
             {
                 self.start_frozen_region(RegionAction::Text);
             }
+            if ocr::available(ocr::Mode::Handwriting) {
+                if tool_row(
+                    ui,
+                    Icon::Handwriting,
+                    "Lire l’écriture manuscrite",
+                    ready && self.frozen,
+                    false,
+                )
+                .on_hover_text("Fige l’image, puis sélectionne quelques lignes.")
+                .clicked()
+                {
+                    self.start_frozen_region(RegionAction::Handwriting);
+                }
+            } else {
+                ui.hyperlink_to(
+                    "Complément OCR manuscrit",
+                    "https://github.com/jossmair/MandaLens/releases/tag/v0.17.15",
+                );
+            }
             if ocr::available(ocr::Mode::Formula)
                 && tool_row(
                     ui,
@@ -4400,6 +4447,7 @@ impl App {
         self.ocr_text.clear();
         self.ocr_status = match mode {
             ocr::Mode::Text => "Lecture du texte en cours…",
+            ocr::Mode::Handwriting => "Lecture de l’écriture manuscrite en cours…",
             ocr::Mode::Formula => "Lecture de la formule en cours…",
         }
         .into();
@@ -4430,11 +4478,13 @@ impl App {
         self.annotations.enabled = false;
         self.cfg.comparison = Comparison::Amelioree;
         self.pane = None;
+        self.settings_open = false;
         self.notice = match action {
             RegionAction::Formula => {
                 "Encadre une seule formule, avec ses exposants et ses dénominateurs."
             }
             RegionAction::Text => "Encadre le texte à lire.",
+            RegionAction::Handwriting => "Encadre une ou plusieurs lignes écrites à la main.",
             RegionAction::Upscale => "Encadre la zone à agrandir.",
             RegionAction::Restore => "Encadre la zone à améliorer.",
         }
@@ -4452,6 +4502,7 @@ impl App {
         };
         match action {
             RegionAction::Text => self.start_ocr(Arc::new(image), ocr::Mode::Text),
+            RegionAction::Handwriting => self.start_ocr(Arc::new(image), ocr::Mode::Handwriting),
             RegionAction::Formula => self.start_ocr(Arc::new(image), ocr::Mode::Formula),
             RegionAction::Upscale => {
                 self.invalidate_render();
@@ -5191,6 +5242,15 @@ impl eframe::App for App {
                         Ok(reading) => {
                             self.ocr_text = reading.text;
                             self.ocr_status = match reading.confidence {
+                                Some(_) if !reading.uncertain_lines.is_empty() => {
+                                    let lines = reading
+                                        .uncertain_lines
+                                        .iter()
+                                        .map(usize::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!("Lignes à vérifier · {lines}")
+                                }
                                 Some(score) if score < 0.80 => {
                                     "Lecture incertaine · vérifie le résultat".into()
                                 }
@@ -6677,10 +6737,9 @@ fn paint_toolbar_tile(
         match button.action {
             Action::Standard(icon) => icons::emblem_sized(ui, icon, 28.0),
             Action::Frozen(tool) => {
-                if let Some(&(_, icon, _)) = FROZEN_TOOLS
+                if let Some(&(_, _, icon, _)) = FROZEN_TOOLS
                     .iter()
-                    .flatten()
-                    .find(|(choice, _, _)| *choice == tool)
+                    .find(|(_, choice, _, _)| *choice == tool)
                 {
                     icons::emblem_sized(ui, icon, 28.0);
                 }
@@ -6843,13 +6902,13 @@ mod layout_tests {
                 .filter(|entry| entry.bar == Bar::Frozen && entry.visible)
                 .count()
         };
-        assert_eq!(frozen(&default), 12);
+        assert_eq!(frozen(&default), 13);
         for entry in &mut default {
             entry.visible = true;
         }
         toolbars::move_button(&mut default, "denoise", Bar::Frozen, Some("polish"));
         compact_frozen_layout(&mut default);
-        assert_eq!(frozen(&default), 16);
+        assert_eq!(frozen(&default), 17);
     }
 
     #[test]

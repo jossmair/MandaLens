@@ -51,6 +51,7 @@ pub enum Icon {
     FrozenReset,
     Gear,
     FocusMask,
+    Handwriting,
 }
 
 fn mark() -> &'static Option<RgbaImage> {
@@ -136,6 +137,7 @@ fn texture(ui: &Ui, icon: Icon) -> Option<TextureHandle> {
         }
         Icon::Gear => settings_icon(),
         Icon::FocusMask => focus_mask_icon(),
+        Icon::Handwriting => handwriting_icon(),
         Icon::FrozenPolish
         | Icon::FrozenPaper
         | Icon::FrozenShadows
@@ -233,6 +235,45 @@ fn focus_mask_icon() -> RgbaImage {
             [8, 27, 49, 255]
         };
         image::Rgba(pixel)
+    });
+    imageops::resize(&icon, 80, 80, imageops::FilterType::Triangle)
+}
+
+fn handwriting_icon() -> RgbaImage {
+    let line = [
+        (15.0, 51.0),
+        (23.0, 47.0),
+        (35.0, 24.0),
+        (39.0, 29.0),
+        (27.0, 49.0),
+        (36.0, 51.0),
+        (47.0, 38.0),
+        (48.0, 48.0),
+        (54.0, 49.0),
+        (62.0, 40.0),
+        (65.0, 45.0),
+    ];
+    let icon = RgbaImage::from_fn(160, 160, |x, y| {
+        let point = egui::pos2(x as f32 * 0.5, y as f32 * 0.5);
+        let edge = egui::vec2((point.x - 40.0).abs() - 29.0, (point.y - 40.0).abs() - 23.0);
+        let round = edge.max(egui::Vec2::ZERO).length();
+        let stroke = line.windows(2).any(|pair| {
+            let start = egui::pos2(pair[0].0, pair[0].1);
+            let delta = egui::pos2(pair[1].0, pair[1].1) - start;
+            let factor = ((point - start).dot(delta) / delta.length_sq()).clamp(0.0, 1.0);
+            point.distance(start + delta * factor) <= 2.5
+        });
+        image::Rgba(if round > 7.0 {
+            [0, 0, 0, 0]
+        } else if stroke {
+            [78, 222, 255, 255]
+        } else if round > 4.0 {
+            [63, 133, 175, 255]
+        } else if (54.0..=56.0).contains(&point.y) && (14.0..=66.0).contains(&point.x) {
+            [20, 72, 109, 255]
+        } else {
+            [9, 31, 53, 255]
+        })
     });
     imageops::resize(&icon, 80, 80, imageops::FilterType::Triangle)
 }

@@ -2,15 +2,19 @@ use image::{imageops, GrayImage, Luma, RgbaImage};
 use ort::{session::Session, value::Tensor};
 use std::{collections::HashMap, path::PathBuf};
 
+mod handwriting;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Text,
+    Handwriting,
     Formula,
 }
 
 pub struct Reading {
     pub text: String,
     pub confidence: Option<f32>,
+    pub uncertain_lines: Vec<usize>,
 }
 
 fn folder() -> Result<PathBuf, String> {
@@ -25,6 +29,7 @@ fn folder() -> Result<PathBuf, String> {
 pub fn available(mode: Mode) -> bool {
     let files: &[&str] = match mode {
         Mode::Text => &["text-det.onnx", "text-rec.onnx", "latin-dictionary.txt"],
+        Mode::Handwriting => &["handwriting-rec.onnx", "handwriting-dictionary.txt"],
         Mode::Formula => &["formula.onnx", "formula-tokenizer.json"],
     };
     folder().is_ok_and(|path| files.iter().all(|file| path.join(file).is_file()))
@@ -40,6 +45,7 @@ pub fn read(image: &RgbaImage, mode: Mode) -> Result<Reading, String> {
     crate::restoration::init()?;
     match mode {
         Mode::Text => read_page(image),
+        Mode::Handwriting => handwriting::read(image),
         Mode::Formula => read_formula(image),
     }
 }
@@ -92,6 +98,10 @@ impl Region {
 }
 
 fn detect(image: &RgbaImage) -> Result<Vec<Region>, String> {
+    detect_regions(image, 96)
+}
+
+fn detect_regions(image: &RgbaImage, limit: usize) -> Result<Vec<Region>, String> {
     let ratio = (1280.0 / image.width().max(image.height()) as f64).min(1.5);
     let aligned = |size: u32| ((size as f64 * ratio).round() as u32).div_ceil(32).max(1) * 32;
     let (width, height) = (aligned(image.width()), aligned(image.height()));
@@ -126,7 +136,7 @@ fn detect(image: &RgbaImage) -> Result<Vec<Region>, String> {
     }
     Ok(line_regions(probabilities, map_width, map_height)
         .into_iter()
-        .take(96)
+        .take(limit)
         .map(|rect| rect.into_source((map_width, map_height), image.dimensions()))
         .collect())
 }
@@ -239,6 +249,7 @@ fn read_page(image: &RgbaImage) -> Result<Reading, String> {
     Ok(Reading {
         text: lines.join("\n"),
         confidence: Some(confidence / characters.max(1) as f32),
+        uncertain_lines: Vec::new(),
     })
 }
 
@@ -357,6 +368,7 @@ fn read_formula(image: &RgbaImage) -> Result<Reading, String> {
     Ok(Reading {
         text,
         confidence: None,
+        uncertain_lines: Vec::new(),
     })
 }
 

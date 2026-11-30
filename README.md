@@ -60,6 +60,8 @@ Dans **Téléphone Android → Définition des photos**, choisissez **Vidéo** o
 
 [Voir les mesures et les limites des traitements sur 237 documents](docs/essais-documents-0.17.md).
 
+Le **complément OCR manuscrit** ajoute la transcription des lignes écrites à la main. Fusionnez son dossier **MandaLens** avec celui du portable, figez l’image, puis sélectionnez la zone avec **Lire l’écriture manuscrite**. Le volet OCR permet de corriger et copier le résultat. [Essais RIMES et documentation](docs/ocr-et-photo-android.md).
+
 Le portable léger inclut l’OCR du texte, HurrDeBlur et SPAN. Pour ajouter l’OCR des formules et UVDoc, téléchargez le complément depuis la version GitHub et fusionnez son dossier MandaLens avec celui du portable.
 
 MandaLens traite les images localement et conserve les réglages près de l’exécutable dans un dossier accessible en écriture. La roue dentée ouvre une fenêtre qui rassemble les réglages. Dans **Barres d’outils**, glissez les icônes pour les réordonner ou les déplacer, puis utilisez l’œil pour les afficher ou les masquer. MandaLens mémorise la disposition.

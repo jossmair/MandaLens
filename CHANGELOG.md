@@ -1,5 +1,10 @@
 # Journal des modifications
 
+## 0.17.15
+
+- Le complément **OCR manuscrit** ajoute la lecture locale de lignes écrites à la main depuis la palette de pause ou le volet OCR.
+- La transcription est modifiable et copiable. MandaLens signale les lignes dont la lecture est incertaine.
+
 ## 0.17.14
 
 - Direct net devient le seul mode direct dans MandaLens A.I. Les anciens profils directs se convertissent en conservant le cadrage et l’intensité.
