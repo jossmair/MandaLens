@@ -50,6 +50,7 @@ pub enum Icon {
     FrozenGrayscale,
     FrozenReset,
     Gear,
+    FocusMask,
 }
 
 fn mark() -> &'static Option<RgbaImage> {
@@ -133,11 +134,8 @@ fn texture(ui: &Ui, icon: Icon) -> Option<TextureHandle> {
             };
             image::load_from_memory(bytes).ok()?.into_rgba8()
         }
-        Icon::Gear => {
-            image::load_from_memory(include_bytes!("../assets/mandalens-roue-dentee-bleue.png"))
-                .ok()?
-                .into_rgba8()
-        }
+        Icon::Gear => settings_icon(),
+        Icon::FocusMask => focus_mask_icon(),
         Icon::FrozenPolish
         | Icon::FrozenPaper
         | Icon::FrozenShadows
@@ -211,6 +209,53 @@ fn icon_image(texture: &TextureHandle, size: f32) -> egui::Image<'_> {
     egui::Image::new(texture)
         .fit_to_exact_size(egui::vec2(size, size))
         .corner_radius(5)
+}
+
+fn focus_mask_icon() -> RgbaImage {
+    RgbaImage::from_fn(80, 80, |x, y| {
+        let inner_corner = !(10..70).contains(&x) && !(16..64).contains(&y);
+        let pixel = if !(5..75).contains(&x) || !(10..70).contains(&y) || inner_corner {
+            [0, 0, 0, 0]
+        } else if (23..57).contains(&x) && (26..54).contains(&y) {
+            if (27..53).contains(&x) && (30..50).contains(&y) {
+                [9, 52 + y as u8, 99 + y as u8, 255]
+            } else {
+                [0, 202, 246, 255]
+            }
+        } else if x <= 8 || x >= 71 || y <= 13 || y >= 66 {
+            [23, 69, 105, 255]
+        } else {
+            [239 - y as u8 / 3, 248 - y as u8 / 4, 252, 255]
+        };
+        image::Rgba(pixel)
+    })
+}
+
+fn settings_icon() -> RgbaImage {
+    let gear = RgbaImage::from_fn(160, 160, |x, y| {
+        let x = x as f32 * 0.5 - 39.75;
+        let y = y as f32 * 0.5 - 39.75;
+        let radius = x.hypot(y);
+        let tooth = std::f32::consts::FRAC_PI_4;
+        let angle = (y.atan2(x) + tooth * 0.5).rem_euclid(tooth) - tooth * 0.5;
+        let edge = 28.0 + (1.0 - ((angle.abs() - 0.15) / 0.07).clamp(0.0, 1.0)) * 8.0;
+        let rgba = if radius > edge {
+            [0, 0, 0, 0]
+        } else if radius > edge - 2.3 {
+            [24, 66, 99, 255]
+        } else if radius > edge - 4.7 {
+            [247, 253, 255, 255]
+        } else if radius > 14.7 {
+            let light = ((18.0 - x - y) * 0.65).clamp(0.0, 48.0) as u8;
+            [165 + light, 199 + light, 221 + light / 2, 255]
+        } else if radius > 12.4 {
+            [56, 164, 208, 255]
+        } else {
+            [11, 31, 49, 255]
+        };
+        image::Rgba(rgba)
+    });
+    imageops::resize(&gear, 80, 80, imageops::FilterType::Triangle)
 }
 
 pub fn button(

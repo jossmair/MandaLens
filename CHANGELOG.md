@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## 0.17.12
+
+- Le bouton **Isoler un rectangle**, au-dessus du cache progressif, laisse la zone choisie visible sur fond blanc. Quatre poignées permettent de redimensionner la zone après le tracé.
+- Le cache progressif dévoile l’image avec un rideau blanc.
+- La roue dentée **Paramètres** adopte un contour clair pour rester lisible à petite taille.
+
 ## 0.17.11
 
 - Sur l’image, la molette zoome de 1× à 5× autour du pointeur, en direct, sur une image figée et en plein écran.

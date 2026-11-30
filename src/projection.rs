@@ -77,6 +77,151 @@ pub struct Framing<'a> {
     pub texture: Rect,
     pub visible: Rect,
     pub navigation: Option<Navigation<'a>>,
+    pub mask: Option<MaskOverlay<'a>>,
+}
+
+pub enum MaskOverlay<'a> {
+    Edit(&'a mut FocusMask),
+    Show(Rect),
+}
+
+#[derive(Default)]
+pub struct FocusMask {
+    pub active: bool,
+    pub area: Option<Rect>,
+    start: Option<Pos2>,
+}
+
+impl FocusMask {
+    pub fn selecting(&self) -> bool {
+        self.active && self.area.is_none()
+    }
+
+    pub fn edit(&mut self, ui: &egui::Ui, image: Rect, visible: Rect) {
+        if !self.active || !image.is_positive() {
+            return;
+        }
+        let clip = image.intersect(ui.clip_rect());
+        if !clip.is_positive() {
+            return;
+        }
+        let painter = ui.painter().with_clip_rect(clip);
+        let primary = egui::PointerButton::Primary;
+        let source = |p: Pos2| visible.min + (p - image.min) / image.size() * visible.size();
+        if let Some(mut area) = self.area {
+            let opening = sub_rect(source_rect(image, visible), area);
+            for (index, (point, horizontal)) in mask_handles(opening).into_iter().enumerate() {
+                let reach = if horizontal {
+                    egui::vec2(15.0, 28.0)
+                } else {
+                    egui::vec2(28.0, 15.0)
+                };
+                let grip =
+                    Rect::from_center_size(point, reach.min(opening.size() * 0.6)).intersect(clip);
+                if !grip.is_positive() {
+                    continue;
+                }
+                let cursor = if horizontal {
+                    egui::CursorIcon::ResizeHorizontal
+                } else {
+                    egui::CursorIcon::ResizeVertical
+                };
+                let response = ui
+                    .interact(
+                        grip,
+                        ui.id().with(("masque-bord", index)),
+                        egui::Sense::drag(),
+                    )
+                    .on_hover_and_drag_cursor(cursor)
+                    .on_hover_text("Glisser pour redimensionner");
+                if let Some(pointer) = response
+                    .interact_pointer_pos()
+                    .filter(|_| response.dragged_by(primary) || response.drag_stopped_by(primary))
+                {
+                    let point = source(pointer);
+                    let minimum = visible.size() * 8.0 / image.size();
+                    match index {
+                        0 => area.min.x = point.x.clamp(0.0, (area.max.x - minimum.x).max(0.0)),
+                        1 => area.max.x = point.x.clamp((area.min.x + minimum.x).min(1.0), 1.0),
+                        2 => area.min.y = point.y.clamp(0.0, (area.max.y - minimum.y).max(0.0)),
+                        _ => area.max.y = point.y.clamp((area.min.y + minimum.y).min(1.0), 1.0),
+                    }
+                }
+            }
+            self.area = Some(area);
+            paint_mask(&painter, image, visible, area);
+            for (point, horizontal) in mask_handles(sub_rect(source_rect(image, visible), area)) {
+                let size = if horizontal {
+                    egui::vec2(6.0, 19.0)
+                } else {
+                    egui::vec2(19.0, 6.0)
+                };
+                painter.rect(
+                    Rect::from_center_size(point, size),
+                    3,
+                    Color32::from_rgb(0, 123, 176),
+                    egui::Stroke::new(1.0_f32, Color32::WHITE),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        } else {
+            let response = ui
+                .interact(clip, ui.id().with("masque-selection"), egui::Sense::drag())
+                .on_hover_and_drag_cursor(egui::CursorIcon::Crosshair);
+            if response.drag_started_by(primary) {
+                self.start = ui
+                    .input(|input| input.pointer.press_origin())
+                    .map(|p| clip.clamp(p));
+            }
+            if let (Some(start), Some(end)) = (self.start, response.interact_pointer_pos()) {
+                let opening = Rect::from_two_pos(start, clip.clamp(end));
+                let area =
+                    Rect::from_two_pos(source(opening.min), source(opening.max)).intersect(UV);
+                if opening.width().min(opening.height()) >= 8.0 {
+                    paint_mask(&painter, image, visible, area);
+                    if response.drag_stopped_by(primary) {
+                        self.area = Some(area);
+                    }
+                }
+            }
+            if response.drag_stopped_by(primary) {
+                self.start = None;
+            }
+        }
+    }
+}
+
+fn mask_handles(opening: Rect) -> [(Pos2, bool); 4] {
+    [
+        (opening.left_center(), true),
+        (opening.right_center(), true),
+        (opening.center_top(), false),
+        (opening.center_bottom(), false),
+    ]
+}
+
+pub fn paint_mask(painter: &egui::Painter, image: Rect, visible: Rect, area: Rect) {
+    let opening = sub_rect(source_rect(image, visible), area).intersect(image);
+    if !opening.is_positive() {
+        painter.rect_filled(image, 0, Color32::WHITE);
+        return;
+    }
+    for blank in [
+        Rect::from_min_max(image.min, Pos2::new(image.right(), opening.top())),
+        Rect::from_min_max(Pos2::new(image.left(), opening.bottom()), image.max),
+        Rect::from_min_max(
+            Pos2::new(image.left(), opening.top()),
+            opening.left_bottom(),
+        ),
+        Rect::from_min_max(
+            opening.right_top(),
+            Pos2::new(image.right(), opening.bottom()),
+        ),
+    ] {
+        if blank.is_positive() {
+            painter.rect_filled(blank, 0, Color32::WHITE);
+        }
+    }
 }
 
 pub struct Navigation<'a> {
@@ -238,6 +383,11 @@ pub fn draw(
                     if let Some(position) = &mut curtain_position {
                         reveal(ui, rect, position);
                     }
+                    match &mut framing.mask {
+                        Some(MaskOverlay::Edit(mask)) => mask.edit(ui, rect, visible),
+                        Some(MaskOverlay::Show(area)) => paint_mask(&painter, rect, visible, *area),
+                        None => {}
+                    }
                     if moving {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -280,7 +430,7 @@ pub fn reveal(ui: &egui::Ui, image: Rect, fraction: &mut f32) {
     let cutoff = image.top() + image.height() * *fraction;
     if *fraction < 1.0 {
         let hidden = Rect::from_min_max(Pos2::new(image.left(), cutoff), image.max);
-        painter.rect_filled(hidden, 0, Color32::from_rgb(6, 12, 22));
+        painter.rect_filled(hidden, 0, Color32::WHITE);
     }
     let grip = Rect::from_center_size(handle.center(), egui::vec2(44.0, 5.0));
     painter.rect_filled(grip, 3, Color32::from_rgb(66, 207, 246));
@@ -290,6 +440,79 @@ pub fn reveal(ui: &egui::Ui, image: Rect, fraction: &mut f32) {
 mod tests {
     use super::*;
     use egui::{CursorIcon, Event, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn rectangular_mask_covers_the_image_in_white_and_all_four_edges_can_move() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::splat(340.0));
+        let image = Rect::from_min_max(Pos2::new(40.0, 40.0), Pos2::new(300.0, 250.0));
+        let mut mask = FocusMask {
+            active: true,
+            ..FocusMask::default()
+        };
+        let mut pass = |events| {
+            let result = ctx.run(
+                RawInput {
+                    screen_rect: Some(viewport),
+                    events,
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        mask.edit(ui, image, UV);
+                    });
+                },
+            );
+            (mask.area, result.shapes)
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut drag = |start, end| {
+            pass(vec![]);
+            pass(vec![Event::PointerMoved(start), press(start, true)]);
+            pass(vec![Event::PointerMoved(end)]);
+            pass(vec![press(end, false)])
+        };
+        let (area, shapes) = drag(Pos2::new(220.0, 180.0), Pos2::new(110.0, 100.0));
+        let mut area = area.unwrap();
+        let opening = sub_rect(image, area);
+        let blanks = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == Color32::WHITE => Some(rect.rect),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(blanks.len(), 4);
+        assert!(blanks.iter().all(|blank| !blank.contains(opening.center())));
+        assert!(
+            (blanks.iter().map(Rect::area).sum::<f32>() + opening.area() - image.area()).abs()
+                < 0.1
+        );
+        for (edge, delta) in [
+            Vec2::new(-20.0, 0.0),
+            Vec2::new(20.0, 0.0),
+            Vec2::new(0.0, -20.0),
+            Vec2::new(0.0, 20.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = mask_handles(sub_rect(image, area))[edge].0;
+            let next = drag(start, start + delta).0.unwrap();
+            match edge {
+                0 => assert!(next.min.x < area.min.x),
+                1 => assert!(next.max.x > area.max.x),
+                2 => assert!(next.min.y < area.min.y),
+                _ => assert!(next.max.y > area.max.y),
+            }
+            area = next;
+        }
+    }
 
     #[test]
     fn mouse_wheel_zooms_about_the_pointer_and_middle_drag_tracks_outside_the_image() {

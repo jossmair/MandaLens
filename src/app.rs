@@ -7,7 +7,9 @@ use crate::{
     icons::{self, Icon},
     ocr,
     pipeline::{self, Noise, Pipeline, Settings, Threshold},
-    projection::{self, sub_rect, Curtain, Framing, Navigation, CENTER, UV},
+    projection::{
+        self, sub_rect, Curtain, FocusMask, Framing, MaskOverlay, Navigation, CENTER, UV,
+    },
     toolbars::{self, Bar},
     Options,
 };
@@ -100,6 +102,7 @@ fn toolbar_catalogue() -> &'static [ToolbarButton] {
                     ("compare", "Comparer à l’original", Icon::Compare),
                     ("annotate", "Annoter", Icon::Pen),
                     ("loupe", "Loupe pédagogique", Icon::Loupe),
+                    ("focus-mask", "Isoler un rectangle", Icon::FocusMask),
                     ("reveal", "Cache progressif", Icon::Reveal),
                 ][..],
             ),
@@ -557,7 +560,7 @@ pub struct App {
     annotations: Annotations,
     projection: bool,
     projection_started: bool,
-    projection_hold: Option<TextureHandle>,
+    projection_hold: Option<(TextureHandle, Rect)>,
     projection_zoom: f32,
     curtain: Curtain,
     displays: Vec<projection::Display>,
@@ -572,6 +575,7 @@ pub struct App {
     ocr_status: String,
     loupe: bool,
     reveal: Option<f32>,
+    focus_mask: FocusMask,
 }
 
 impl App {
@@ -597,7 +601,11 @@ impl App {
             cfg.filters.direct_net = true;
         }
         migrate_quality_profile(&mut cfg);
+        let add_mask = !cfg.toolbars.iter().any(|entry| entry.id == "focus-mask");
         toolbars::reconcile(&mut cfg.toolbars, toolbar_catalogue());
+        if add_mask {
+            toolbars::move_button(&mut cfg.toolbars, "focus-mask", Bar::Left, Some("reveal"));
+        }
         if let Some(id) = opts.profile {
             if let Some(settings) = pipeline::profile(&id) {
                 cfg.filters = settings;
@@ -1057,6 +1065,7 @@ impl App {
             ocr_status: String::new(),
             loupe: false,
             reveal: None,
+            focus_mask: FocusMask::default(),
         };
         app.discover(ctx, None);
         if let Some(path) = opts.image {
@@ -1810,6 +1819,20 @@ impl App {
         self.reveal = self.reveal.is_none().then_some(0.0);
         if self.reveal.is_some() {
             self.loupe = false;
+            self.focus_mask = FocusMask::default();
+        }
+    }
+
+    fn toggle_focus_mask(&mut self) {
+        let active = !self.focus_mask.active;
+        self.focus_mask = FocusMask::default();
+        if active {
+            self.focus_mask.active = true;
+            self.reveal = None;
+            self.loupe = false;
+            self.clear_selection();
+            self.frozen_edits.corner_draft = None;
+            self.notice = "Tracez le rectangle à laisser visible".into();
         }
     }
 
@@ -1822,6 +1845,7 @@ impl App {
             && !self.selecting
             && !self.annotations.enabled
             && self.reveal.is_none()
+            && !self.focus_mask.selecting()
             && self.frozen_edits.corner_draft.is_none()
     }
 
@@ -2121,6 +2145,7 @@ impl App {
                     | Icon::Compare
                     | Icon::Pen
                     | Icon::Loupe
+                    | Icon::FocusMask
                     | Icon::Reveal => ready,
                     _ => true,
                 };
@@ -2131,6 +2156,7 @@ impl App {
                     Icon::Compare => self.cfg.comparison != Comparison::Amelioree,
                     Icon::Pen => self.annotations.enabled,
                     Icon::Loupe => self.loupe,
+                    Icon::FocusMask => self.focus_mask.active,
                     Icon::Reveal => self.reveal.is_some(),
                     Icon::Fullscreen => self.fullscreen,
                     _ => panel.is_some() && self.pane == panel,
@@ -2161,8 +2187,10 @@ impl App {
                                 self.loupe = !self.loupe;
                                 if self.loupe {
                                     self.reveal = None;
+                                    self.focus_mask = FocusMask::default();
                                 }
                             }
+                            Icon::FocusMask => self.toggle_focus_mask(),
                             Icon::Reveal => self.toggle_reveal(),
                             _ => {}
                         }
@@ -3842,8 +3870,9 @@ impl App {
                 None
             } else {
                 self.output.as_ref().map(|frame| {
-                    let image = visible_image(&frame.output, self.visible_uv());
-                    texture(ctx, None, "projection figée", &image)
+                    let visible = self.visible_uv();
+                    let image = visible_image(&frame.output, visible);
+                    (texture(ctx, None, "projection figée", &image), visible)
                 })
             };
         }
@@ -4805,6 +4834,7 @@ impl App {
                     comparison = Comparison::Juxtaposee;
                 }
                 let copy_full = !self.selecting
+                    && !self.focus_mask.selecting()
                     && ui.rect_contains_pointer(area)
                     && ui.input(|input| {
                         input
@@ -4834,6 +4864,9 @@ impl App {
                         let rect = projection::fit(area, size(&before));
                         paint(ui, &before, rect, display_uv);
                         draw_document_handles(ui, rect, corners);
+                        if let Some(opening) = self.focus_mask.area {
+                            projection::paint_mask(ui.painter(), rect, UV, opening);
+                        }
                         return;
                     }
                 }
@@ -4882,7 +4915,9 @@ impl App {
                             response.on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
                     }
                     if let Some(p) = response.interact_pointer_pos().filter(|_| {
-                        response.dragged_by(egui::PointerButton::Primary) || response.clicked()
+                        !self.focus_mask.selecting()
+                            && (response.dragged_by(egui::PointerButton::Primary)
+                                || response.clicked())
                     }) {
                         self.split = ((p.x - target.left()) / target.width()).clamp(0.0, 1.0);
                     }
@@ -4941,10 +4976,15 @@ impl App {
                     };
                     self.save_capture_as(true, export);
                 }
-                if comparison == Comparison::Amelioree || self.selecting_text {
+                if !self.focus_mask.selecting()
+                    && (comparison == Comparison::Amelioree || self.selecting_text)
+                {
                     self.selection_overlay(ui, target);
                 }
-                if self.annotations.enabled && comparison != Comparison::Originale {
+                if !self.focus_mask.selecting()
+                    && self.annotations.enabled
+                    && comparison != Comparison::Originale
+                {
                     let response = ui.interact(
                         target,
                         ui.id().with("annotations"),
@@ -4993,6 +5033,10 @@ impl App {
                         );
                     }
                 }
+                self.focus_mask.edit(ui, target, visible);
+                if let (Some(left), Some(opening)) = (left, self.focus_mask.area) {
+                    projection::paint_mask(ui.painter(), left, visible, opening);
+                }
                 if moving {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -5027,13 +5071,23 @@ impl App {
                     view.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                 }
                 let held = self.projection_hold.is_some();
+                let mask = self.focus_mask.area.map(|area| {
+                    let area = self.projection_hold.as_ref().map_or(area, |(_, view)| {
+                        sub_rect(projection::source_rect(UV, *view), area)
+                    });
+                    MaskOverlay::Show(area)
+                });
                 projection::draw(
                     view,
-                    self.projection_hold.as_ref().or(self.after.as_ref()),
+                    self.projection_hold
+                        .as_ref()
+                        .map(|(image, _)| image)
+                        .or(self.after.as_ref()),
                     Framing {
                         texture: if held { UV } else { self.display_uv },
                         visible: if held { UV } else { self.visible_uv() },
                         navigation: None,
+                        mask,
                     },
                     &self.annotations,
                     self.curtain,
@@ -5143,6 +5197,7 @@ impl eframe::App for App {
             self.selecting = false;
             self.selecting_text = false;
             self.selection_start = None;
+            self.focus_mask = FocusMask::default();
         }
         self.shortcuts(ctx);
         // The viewport command sent by a toolbar click takes effect after this frame.
@@ -5196,6 +5251,7 @@ impl eframe::App for App {
                         center: &mut self.zoom_center,
                         primary_pan,
                     }),
+                    mask: Some(MaskOverlay::Edit(&mut self.focus_mask)),
                 },
                 &self.annotations,
                 Curtain::Image,
@@ -5203,6 +5259,7 @@ impl eframe::App for App {
                 self.reveal.as_mut(),
             );
             if !self.selecting
+                && !self.focus_mask.selecting()
                 && ctx.input(|i| {
                     i.pointer
                         .button_double_clicked(egui::PointerButton::Primary)
