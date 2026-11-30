@@ -15,7 +15,15 @@ pub fn valid(points: Corners) -> bool {
 }
 
 pub fn detect(image: &RgbaImage) -> Option<Corners> {
+    detect_with_contrast(&imageops::thumbnail(image, 160, 120), 25)
+}
+
+pub fn suggest(image: &RgbaImage) -> Option<Corners> {
     let small = imageops::thumbnail(image, 160, 120);
+    detect_with_contrast(&small, 25).or_else(|| detect_with_contrast(&small, 12))
+}
+
+fn detect_with_contrast(small: &RgbaImage, contrast: u8) -> Option<Corners> {
     let (w, h) = small.dimensions();
     if w < 24 || h < 24 {
         return None;
@@ -32,7 +40,7 @@ pub fn detect(image: &RgbaImage) -> Option<Corners> {
         for x in 1..w - 1 {
             let [r, g, b, _] = small[(x, y)].0;
             candidates[(y * w + x) as usize] = luminance(x, y)
-                >= background.saturating_add(25).max(105)
+                >= background.saturating_add(contrast).max(105)
                 && r.max(g).max(b) - r.min(g).min(b) < 48;
         }
     }
@@ -185,6 +193,23 @@ pub fn rectify(source: &RgbaImage, corners: Corners) -> Option<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_suggestion_detects_a_page_on_a_light_background() {
+        let image = RgbaImage::from_fn(200, 150, |x, y| {
+            let value = if (32..171).contains(&x) && (22..133).contains(&y) {
+                187
+            } else {
+                168
+            };
+            Rgba([value, value, value, 255])
+        });
+        assert!(detect(&image).is_none());
+        let corners = suggest(&image).unwrap();
+        assert!(valid(corners));
+        assert!((corners[0][0] - 0.16).abs() < 0.035);
+        assert!((corners[2][1] - 0.89).abs() < 0.035);
+    }
 
     #[test]
     fn detects_and_rectifies_bright_trapezoid() {

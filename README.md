@@ -20,9 +20,9 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 | En classe | Dans MandaLens |
 | --- | --- |
 | Montrer une copie | Webcam, visualiseur USB, téléphone Android 12+ via Scrcpy, ou image ouverte. |
-| Clarifier le document | Direct net, **Direct IA rapide** et **Direct IA détail** pour le flux vidéo, **Cahier HD** pour retrouver des blancs clairs et des carreaux visibles, **Ultra HD** pour fusionner les vues stables. |
-| Restaurer une page | Traitement local des ombres, mise à plat des pages courbées avec UVDoc, défloutage HurrDeBlur et agrandissement neuronal. |
-| Récupérer un passage | OCR d’une page ou d’une zone sélectionnée, transcription en LaTeX d’une formule isolée, agrandissement ou défloutage neuronal d’un détail. |
+| Clarifier le document | **Direct net** pour le flux vidéo, **Cahier HD** pour retrouver des blancs clairs et des carreaux visibles, **Ultra HD** pour fusionner les vues stables. |
+| Restaurer une page | Traitement local des ombres, mise à plat des pages courbées avec le complément UVDoc, défloutage HurrDeBlur et agrandissement neuronal. |
+| Récupérer un passage | OCR d’une page ou d’une zone sélectionnée, transcription en LaTeX d’une formule isolée avec le complément, agrandissement ou défloutage neuronal d’un détail. |
 | Expliquer et partager | Loupe, annotations, cache progressif, capture de zone, carrousel des captures et PDF multipage. |
 | Occuper tout l’écran | **F11** affiche l’image et ses annotations en plein écran. **Échap** revient à l’interface. |
 
@@ -54,11 +54,13 @@ Dans la barre de gauche, **Isoler un rectangle** laisse une zone visible sur du 
 
 Tournez la **molette** sur l’image pour zoomer autour du pointeur. Maintenez le **bouton du milieu** et bougez la souris pour déplacer l’image zoomée, en direct, en pause ou en plein écran.
 
-**Espace** fige l’image. Dans la palette à droite de Pause, **Redresser la feuille** propose un cadrage automatique ou un réglage par quatre poignées. **Lire et copier** extrait le texte. Pour une expression mathématique, clique sur **Lire une formule** et encadre-la seule. Le résultat LaTeX se modifie avant de le copier.
+**Espace** fige l’image. Dans la palette à droite de Pause, **Redresser la feuille** propose les quatre coins sur l’image entière. Ajustez-les avec les poignées et cliquez sur **Appliquer**. **Lire et copier** extrait le texte. Avec le complément OCR des formules, cliquez sur **Lire une formule** et encadrez l’expression seule. Le résultat LaTeX se modifie avant de le copier.
 
 Dans **Téléphone Android → Définition des photos**, choisissez **Vidéo** ou **Photo max**. En définition maximale, MandaLens reprend le réglage manuel ou la distance communiquée par l’autofocus du direct. Le téléphone de test a fourni un JPEG de 4 096 × 3 072 et conservé la distance mesurée en vidéo. [Fonctionnement et mesures de la photo Android et de l’OCR](docs/ocr-et-photo-android.md).
 
 [Voir les mesures et les limites des traitements sur 237 documents](docs/essais-documents-0.17.md).
+
+Le portable léger inclut l’OCR du texte, HurrDeBlur et SPAN. Pour ajouter l’OCR des formules et UVDoc, téléchargez le complément depuis la version GitHub et fusionnez son dossier MandaLens avec celui du portable.
 
 MandaLens traite les images localement et conserve les réglages près de l’exécutable dans un dossier accessible en écriture. La roue dentée ouvre une fenêtre qui rassemble les réglages. Dans **Barres d’outils**, glissez les icônes pour les réordonner ou les déplacer, puis utilisez l’œil pour les afficher ou les masquer. MandaLens mémorise la disposition.
 

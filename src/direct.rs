@@ -11,7 +11,7 @@ const CELLS: usize = COLUMNS * ROWS;
 
 pub fn canonical_profile(id: &str) -> &str {
     match id {
-        "hd-auto" | "hd-direct" | "hd-live-x2" => PROFILE,
+        "hd-auto" | "hd-direct" | "hd-live-x2" | FAST_AI | DETAIL_AI => PROFILE,
         _ => id,
     }
 }

@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## 0.17.14
+
+- Direct net devient le seul mode direct dans MandaLens A.I. Les anciens profils directs se convertissent en conservant le cadrage et l’intensité.
+- Le redressement propose des coins sur l’image entière. Ajustez-les si besoin, puis appliquez le recadrage.
+- Le portable léger regroupe la lecture de texte, le défloutage et la super-résolution ×2. L’OCR des formules et l’aplatissement des pages courbées sont disponibles dans un complément séparé.
+
 ## 0.17.13
 
 - L’icône **Isoler un rectangle** utilise du bleu nuit et du cyan.

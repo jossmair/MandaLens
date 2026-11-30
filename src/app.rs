@@ -189,24 +189,12 @@ fn compact_frozen_layout(placements: &mut [toolbars::Placement]) {
 
 const COMPACT_COMMAND_HEIGHT: f32 = 42.0;
 
-const QUALITY_MODES: [(&str, &str, &str, Icon); 5] = [
+const QUALITY_MODES: [(&str, &str, &str, Icon); 3] = [
     (
         DIRECT_PROFILE,
         "Direct net",
         "Éclaircit les ombres et rend les traits plus lisibles.",
         Icon::Live,
-    ),
-    (
-        direct::FAST_AI,
-        "Direct IA rapide",
-        "Renforce les contours, même sur un PC modeste.",
-        Icon::Engine,
-    ),
-    (
-        direct::DETAIL_AI,
-        "Direct IA détail",
-        "Affine les petits traits pendant le direct.",
-        Icon::Resolution,
     ),
     (
         "hd-paper",
@@ -266,6 +254,9 @@ fn migrate_quality_profile(config: &mut Config) {
         config.filters.natural_paper = false;
         config.filters.fusion_frames = 0;
         config.filters.engine_mode = crate::engine::Mode::Manuel;
+        config.filters.neural = false;
+        config.filters.neural_live = false;
+        config.filters.neural_model = crate::sr::Model::Aucun;
     }
 }
 
@@ -494,7 +485,6 @@ struct Work {
     finish_ultra: bool,
     held_views: u32,
     enhance_frozen: bool,
-    adaptive_neural: bool,
     stream: u64,
     received: Instant,
     displayed_original: Option<Arc<RgbaImage>>,
@@ -567,6 +557,7 @@ pub struct App {
     last: Option<(Arc<RgbaImage>, Instant)>,
     output: Option<Processed>,
     before: Option<TextureHandle>,
+    corner_preview: Option<TextureHandle>,
     after: Option<TextureHandle>,
     display_uv: Rect,
     zoom_center: Pos2,
@@ -631,6 +622,11 @@ impl App {
             cfg.filters.direct_net = true;
         }
         migrate_quality_profile(&mut cfg);
+        if cfg.filters.restoration != crate::restoration::Model::Aucun
+            && !cfg.filters.restoration.installed()
+        {
+            cfg.filters.restoration = crate::restoration::Model::Aucun;
+        }
         let add_mask = !cfg.toolbars.iter().any(|entry| entry.id == "focus-mask");
         toolbars::reconcile(&mut cfg.toolbars, toolbar_catalogue());
         if !cfg.compact_frozen_layout {
@@ -856,7 +852,7 @@ impl App {
                         "Sélectionne la sortie native, sans seuillage ni agrandissement classique"
                             .into(),
                     )
-                } else if work.adaptive_neural
+                } else if settings.direct_net
                     && settings.neural_live
                     && matches!(
                         selected,
@@ -1061,6 +1057,7 @@ impl App {
             last: None,
             output: None,
             before: None,
+            corner_preview: None,
             after: None,
             display_uv: UV,
             zoom_center: CENTER,
@@ -1433,11 +1430,6 @@ impl App {
                     finish_ultra,
                     held_views: held.map_or(0, |(_, views)| *views),
                     enhance_frozen: frozen_tool == Some(FrozenTool::Polish),
-                    adaptive_neural: frozen_tool != Some(FrozenTool::Upscale)
-                        && matches!(
-                            self.cfg.profile.as_str(),
-                            direct::FAST_AI | direct::DETAIL_AI
-                        ),
                     stream: self.stream,
                     received: *received,
                     displayed_original: self
@@ -1553,6 +1545,7 @@ impl App {
         self.last = None;
         self.output = None;
         self.before = None;
+        self.corner_preview = None;
         self.after = None;
         self.display_uv = UV;
         self.zoom_center = CENTER;
@@ -2107,6 +2100,14 @@ impl App {
                     .find(|button| button.id == entry.id)
                     .copied()
             })
+            .filter(|button| match button.action {
+                Action::Frozen(FrozenTool::Math) => ocr::available(ocr::Mode::Formula),
+                Action::Frozen(tool) => {
+                    let model = tool.model();
+                    model == crate::restoration::Model::Aucun || model.installed()
+                }
+                _ => true,
+            })
             .collect()
     }
 
@@ -2433,7 +2434,7 @@ impl App {
                     return;
                 }
                 self.frozen_edits.editor = Some(tool);
-                if tool == FrozenTool::Straighten && self.frozen_edits.corners.is_none() {
+                if tool == FrozenTool::Straighten {
                     self.detect_frozen_page();
                 }
             }
@@ -2463,22 +2464,28 @@ impl App {
     }
 
     fn detect_frozen_page(&mut self) {
-        self.frozen_edits.corner_draft = None;
         let source = self
             .frozen_edits
             .region
             .as_ref()
             .or_else(|| self.last.as_ref().map(|(frame, _)| frame));
-        if let Some(corners) = source.and_then(|frame| crate::perspective::detect(frame)) {
-            self.frozen_edits.corners = Some(corners);
-            self.render_frozen("Feuille redressée");
-        } else {
+        if let Some(source) = source {
+            let suggestion = crate::perspective::suggest(source);
             self.frozen_edits.corner_draft = Some(
-                self.frozen_edits
-                    .corners
+                suggestion
+                    .or(self.frozen_edits.corners)
                     .unwrap_or(crate::perspective::FRAME),
             );
-            self.notice = "Glisse les poignées sur les coins de la feuille".into();
+            self.corner_preview = Some(self.ctx.load_texture(
+                "Feuille avant redressement",
+                preview_image(source, 2560),
+                egui::TextureOptions::LINEAR,
+            ));
+            self.notice = if suggestion.is_some() {
+                "Coins de la feuille proposés".into()
+            } else {
+                "Place les poignées sur les coins de la feuille".into()
+            };
         }
     }
 
@@ -2513,7 +2520,7 @@ impl App {
                     } else {
                         control_label(ui, Icon::FrozenStraighten, "Redresser la feuille");
                         if let Some(corners) = self.frozen_edits.corner_draft {
-                            ui.label("Glisse les quatre coins sur les bords de la feuille.");
+                            ui.label("Vérifie les coins, puis applique.");
                             let apply =
                                 icons::named_button(ui, Icon::FrozenStraighten, "Appliquer");
                             if ui
@@ -2522,31 +2529,18 @@ impl App {
                             {
                                 self.frozen_edits.corners = Some(corners);
                                 self.frozen_edits.corner_draft = None;
+                                self.corner_preview = None;
                                 self.render_frozen("Feuille redressée");
                             }
                             if ui.button("Annuler l’ajustement").clicked() {
                                 self.frozen_edits.corner_draft = None;
+                                self.corner_preview = None;
                             }
                         } else {
-                            if tool_row(ui, Icon::FrozenPolish, "Détecter les coins", true, false)
+                            if tool_row(ui, Icon::FrozenPolish, "Détecter et ajuster", true, false)
                                 .clicked()
                             {
                                 self.detect_frozen_page();
-                            }
-                            if tool_row(
-                                ui,
-                                Icon::FrozenStraighten,
-                                "Ajuster les coins",
-                                true,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                self.frozen_edits.corner_draft = Some(
-                                    self.frozen_edits
-                                        .corners
-                                        .unwrap_or(crate::perspective::FRAME),
-                                );
                             }
                         }
                     }
@@ -2868,10 +2862,7 @@ impl App {
             }
             ui.add_space(4.);
         }
-        if matches!(
-            self.cfg.profile.as_str(),
-            direct::FAST_AI | direct::DETAIL_AI
-        ) {
+        if self.cfg.profile == DIRECT_PROFILE && self.cfg.filters.neural_live {
             if let Some(status) = self
                 .output
                 .as_ref()
@@ -3043,9 +3034,10 @@ impl App {
                     "UVDoc · image figée",
                 ),
             ] {
-                if tool_row(ui, icon, label, option.installed(), model == option)
-                    .on_hover_text(tooltip)
-                    .clicked()
+                if option.installed()
+                    && tool_row(ui, icon, label, true, model == option)
+                        .on_hover_text(tooltip)
+                        .clicked()
                 {
                     self.cfg.filters.restoration = if model == option {
                         Restore::Aucun
@@ -3130,7 +3122,9 @@ impl App {
                         (Restore::FastDvdNet, "Nettoyer la vidéo"),
                         (Restore::TextGestalt, "Rendre un mot plus lisible"),
                         (Restore::Tsrn, "Rendre un mot plus lisible · TSRN"),
-                    ],
+                    ]
+                    .into_iter()
+                    .filter(|(model, _)| *model == Restore::Aucun || model.installed()),
                 );
             });
         ui.add_space(8.0);
@@ -3160,7 +3154,11 @@ impl App {
                         (SuperResolution::Span, "SPAN ×2 · image figée"),
                         (SuperResolution::Espcn, "Trois fois plus grande · IA"),
                         (SuperResolution::RealEsrgan, "Quatre fois plus grande · IA"),
-                    ],
+                    ]
+                    .into_iter()
+                    .filter(|(model, _)| {
+                        *model != SuperResolution::RealEsrgan || crate::realesrgan::available()
+                    }),
                 );
             });
         if (restore, large) != choice_before {
@@ -3168,7 +3166,7 @@ impl App {
                 if choice_before.0 != Restore::FastDvdNet {
                     large = SuperResolution::Aucun;
                 } else {
-                    restore = Restore::NafNet;
+                    restore = Restore::HurrDeblur;
                 }
             }
             self.set_simple_image_options(restore, large);
@@ -3206,7 +3204,7 @@ impl App {
                 .inner;
             if clicked {
                 if both_default {
-                    self.set_simple_image_options(Restore::NafNet, SuperResolution::Fsrcnn);
+                    self.set_simple_image_options(Restore::HurrDeblur, SuperResolution::Span);
                 } else {
                     self.set_simple_image_options(restore, large);
                 }
@@ -3387,7 +3385,9 @@ impl App {
                     (Restore::UvDoc, Restore::UvDoc.name()),
                     (Restore::Tsrn, Restore::Tsrn.name()),
                     (Restore::TextGestalt, Restore::TextGestalt.name()),
-                ],
+                ]
+                .into_iter()
+                .filter(|(model, _)| *model == Restore::Aucun || model.installed()),
             );
             if settings.restoration != Restore::Aucun && !settings.restoration.installed() {
                 ui.label("Graphe absent du dossier neural. Voir le guide des modèles.");
@@ -4352,14 +4352,15 @@ impl App {
             {
                 self.start_frozen_region(RegionAction::Text);
             }
-            if tool_row(
-                ui,
-                Icon::Document,
-                "Lire une formule en LaTeX",
-                ready && ocr::available(ocr::Mode::Formula),
-                false,
-            )
-            .clicked()
+            if ocr::available(ocr::Mode::Formula)
+                && tool_row(
+                    ui,
+                    Icon::Document,
+                    "Lire une formule en LaTeX",
+                    ready && ocr::available(ocr::Mode::Formula),
+                    false,
+                )
+                .clicked()
             {
                 self.start_frozen_region(RegionAction::Formula);
             }
@@ -4897,8 +4898,9 @@ impl App {
                 let area = area.shrink(if self.cfg.toolbar_collapsed { 0.0 } else { 7.0 });
                 if self.frozen {
                     if let Some(corners) = &mut self.frozen_edits.corner_draft {
-                        let rect = projection::fit(area, size(&before));
-                        paint(ui, &before, rect, display_uv);
+                        let preview = self.corner_preview.as_ref().unwrap_or(&before);
+                        let rect = projection::fit(area, preview.size_vec2());
+                        paint(ui, preview, rect, UV);
                         draw_document_handles(ui, rect, corners);
                         if let Some(opening) = self.focus_mask.area {
                             projection::paint_mask(ui.painter(), rect, UV, opening);
@@ -5308,6 +5310,9 @@ impl eframe::App for App {
             self.toast(ctx);
         }
         self.projector(ctx);
+        if self.frozen_edits.corner_draft.is_none() {
+            self.corner_preview = None;
+        }
         self.persist(
             ctx,
             changed || zoom_changed || zoom_before_image != self.cfg.filters.zoom,
@@ -5952,16 +5957,19 @@ fn projection_zoom_slider(ui: &mut egui::Ui, zoom: &mut f32) {
     });
 }
 
-fn choices<T: Copy + PartialEq, const N: usize>(
+fn choices<'a, T: Copy + PartialEq, I: IntoIterator<Item = (T, &'a str)>>(
     ui: &mut egui::Ui,
     id: &str,
     value: &mut T,
-    options: [(T, &str); N],
-) {
+    options: I,
+) where
+    I::IntoIter: Clone,
+{
+    let options = options.into_iter();
     let label = options
-        .iter()
+        .clone()
         .find(|(v, _)| v == value)
-        .map_or("Choisir", |(_, text)| *text);
+        .map_or("Choisir", |(_, text)| text);
     egui::ComboBox::from_id_salt(id)
         .selected_text(label)
         .show_ui(ui, |ui| {
@@ -7088,7 +7096,13 @@ mod layout_tests {
 
     #[test]
     fn old_live_modes_keep_the_users_framing_and_intensity_when_migrated() {
-        for id in ["hd-auto", "hd-direct", "hd-live-x2"] {
+        for id in [
+            "hd-auto",
+            "hd-direct",
+            "hd-live-x2",
+            direct::FAST_AI,
+            direct::DETAIL_AI,
+        ] {
             let mut cfg = Config {
                 profile: id.into(),
                 filters: Settings {
@@ -7097,6 +7111,8 @@ mod layout_tests {
                     zoom: 1.8,
                     natural_paper: true,
                     fusion_frames: 4,
+                    neural_live: true,
+                    neural_model: crate::sr::Model::EspcnX2,
                     ..Settings::default()
                 },
                 ..Config::default()
@@ -7109,6 +7125,8 @@ mod layout_tests {
             assert_eq!(cfg.filters.intensity, 62);
             assert_eq!(cfg.filters.rotation_angle(), 112);
             assert_eq!(cfg.filters.zoom, 1.8);
+            assert_eq!(cfg.filters.neural_model, crate::sr::Model::Aucun);
+            assert!(!cfg.filters.neural_live);
             assert!(pipeline::profile(id).unwrap().direct_net);
         }
     }
@@ -7186,7 +7204,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn quality_presets_load_classic_paper_and_two_distinct_live_models() {
+    fn quality_presets_load_classic_paper_and_one_live_mode() {
         let mut saved = Config {
             profile: "hd-paper".into(),
             filters: Settings {
@@ -7201,20 +7219,15 @@ mod layout_tests {
         assert!(saved.filters.classic_paper && saved.filters.student_paper);
         assert_eq!(saved.filters.intensity, 72);
         assert_eq!(saved.filters.grid_strength, 31);
-        for (id, model) in [
-            (direct::FAST_AI, crate::sr::Model::Fsrcnn),
-            (direct::DETAIL_AI, crate::sr::Model::EspcnX2),
-        ] {
-            change_quality_profile(&mut saved, id);
-            assert_eq!(saved.filters.neural_model, model);
-            assert!(saved.filters.direct_net && saved.filters.neural_live);
-            assert!(!saved.filters.classic_paper);
-        }
+        change_quality_profile(&mut saved, DIRECT_PROFILE);
+        assert!(saved.filters.direct_net);
+        assert!(!saved.filters.classic_paper);
     }
 
     #[test]
     fn frozen_tool_uses_a_copy_of_the_live_settings() {
-        let settings = pipeline::profile(direct::FAST_AI).unwrap();
+        let mut settings = pipeline::profile(DIRECT_PROFILE).unwrap();
+        settings.neural_model = crate::sr::Model::Fsrcnn;
         let mut frozen = settings.clone();
         FrozenTool::Upscale.apply(&mut frozen);
         assert_eq!(frozen.neural_model, crate::sr::Model::Span);

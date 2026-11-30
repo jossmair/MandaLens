@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "mandalens"
-version = "0.17.13"
+version = "0.17.14"
 dependencies = [
  "arboard",
  "bytemuck",

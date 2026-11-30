@@ -26,6 +26,18 @@ Pour reproduire les mesures avec les paires dans `target/qa/osr` :
 cargo test --release --locked direct::tests:: -- --ignored --nocapture --test-threads=1
 ```
 
+## Choix du mode direct dans MandaLens 0.17.14
+
+Le test prend une paire sur cinq parmi les 237 paires OSR triées par nom, soit 48 paires. Les images sont ramenées à 384 px sur le grand côté et le réglage est à 75 %. L’essai compare le rendu Direct net et ce même rendu suivi de la correction de détails FSRCNN ou ESPCN, dans leur budget de calcul CPU.
+
+| Mode | PSNR RGB |
+|---|---:|
+| Direct net | 20,694 dB |
+| Direct IA rapide avec FSRCNN | 20,673 dB |
+| Direct IA détail avec ESPCN | 20,683 dB |
+
+Les écarts de 0,011 à 0,021 dB sont très faibles. Sur ces documents ombrés, le raffinement neuronal ne rapproche pas les images de la référence. Direct net est le seul préréglage direct affiché. Cet essai ne mesure ni la netteté perçue ni la cadence sur une caméra réelle. Reproduction avec le corpus OSR installé : cargo test --locked osr_compare_live_presets -- --ignored --nocapture.
+
 ## Mesures historiques de Visualisator 0.1.0
 
 Mesures réalisées le 24 novembre 2026 sur Windows 11 x64 (build 26200), Intel Core i7-1165G7, 8 processeurs logiques et Intel Iris Xe Graphics. Les essais Release ci-dessous ont été effectués hors compilation concurrente. Les objectifs du cahier des charges sont 30 images/s en Full HD et moins de 50 ms de latence logicielle.

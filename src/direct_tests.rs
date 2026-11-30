@@ -86,6 +86,60 @@ fn mix_75(output: &mut RgbaImage, source: &RgbaImage) {
 }
 
 #[test]
+#[ignore = "Nécessite le corpus OSR dans target/qa/osr."]
+fn osr_compare_live_presets() {
+    use crate::sr::{self, LiveDetail, Model};
+    let folder = Path::new("target/qa/osr");
+    let mut paths = fs::read_dir(folder.join("capture"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths.len(), 237);
+    let mut samples = 0;
+    let mut errors = [0.0; 3];
+    let mut net = Pipeline::default();
+    let settings = pipeline::profile(crate::direct::PROFILE).unwrap();
+    for path in paths.iter().step_by(5) {
+        let source = image::open(path).unwrap().thumbnail(384, 384).to_rgba8();
+        let truth = image::open(folder.join("reference").join(path.file_name().unwrap()))
+            .unwrap()
+            .thumbnail(384, 384)
+            .to_rgba8();
+        assert_eq!(source.dimensions(), truth.dimensions());
+        let mut output = net.process(&source, &settings);
+        mix_75(&mut output, &source);
+        for (error, model) in errors
+            .iter_mut()
+            .zip([Model::Aucun, Model::Fsrcnn, Model::EspcnX2])
+        {
+            let mut rendered = output.clone();
+            if model != Model::Aucun {
+                LiveDetail::default()
+                    .apply(&mut rendered, model, false, 75, |sample| {
+                        sr::enhance(sample, model)
+                            .map(|image| (image, "CPU"))
+                            .map_err(str::to_owned)
+                    })
+                    .unwrap();
+            }
+            *error += rendered
+                .pixels()
+                .zip(truth.pixels())
+                .flat_map(|(a, b)| {
+                    (0..3).map(move |channel| f64::from(a[channel]) - f64::from(b[channel]))
+                })
+                .map(|difference| difference * difference)
+                .sum::<f64>();
+        }
+        samples += truth.pixels().len() * 3;
+    }
+    let db = errors.map(|error| 10.0 * (255.0_f64.powi(2) * samples as f64 / error).log10());
+    println!("PSNR RGB sur 48 paires OSR à 75 %, CPU · Direct net {:.3} dB · FSRCNN {:.3} dB · ESPCN {:.3} dB", db[0], db[1], db[2]);
+}
+
+#[test]
 #[ignore = "Nécessite les 237 paires OSR dans target/qa/osr. Exécuter en Release."]
 fn osr_direct_net() {
     let folder = Path::new("target/qa/osr");

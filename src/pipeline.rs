@@ -168,16 +168,6 @@ pub fn profile(id: &str) -> Option<Settings> {
             direct_net: true,
             ..Settings::default()
         },
-        crate::direct::FAST_AI | crate::direct::DETAIL_AI => Settings {
-            direct_net: true,
-            neural_live: true,
-            neural_model: if id == crate::direct::FAST_AI {
-                crate::sr::Model::Fsrcnn
-            } else {
-                crate::sr::Model::EspcnX2
-            },
-            ..Settings::default()
-        },
         "hd-paper" => Settings {
             student_paper: true,
             classic_paper: true,
