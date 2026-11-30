@@ -76,7 +76,71 @@ pub const CENTER: Pos2 = Pos2::new(0.5, 0.5);
 pub struct Framing<'a> {
     pub texture: Rect,
     pub visible: Rect,
-    pub pan: Option<(&'a mut Pos2, f32)>,
+    pub navigation: Option<Navigation<'a>>,
+}
+
+pub struct Navigation<'a> {
+    pub zoom: &'a mut f32,
+    pub center: &'a mut Pos2,
+    pub primary_pan: bool,
+}
+
+impl Navigation<'_> {
+    pub fn mouse(&mut self, ui: &egui::Ui, images: &[Rect]) -> bool {
+        let middle = egui::PointerButton::Middle;
+        let (pointer, scroll, pressed, held, released, delta, drawing) = ui.input(|input| {
+            let pointer = &input.pointer;
+            (
+                pointer.hover_pos(),
+                input.raw_scroll_delta.y,
+                pointer.button_pressed(middle),
+                pointer.button_down(middle),
+                pointer.button_released(middle),
+                pointer.delta(),
+                pointer.primary_down(),
+            )
+        });
+        let hovered = images.iter().position(|rect| {
+            rect.is_positive() && ui.rect_contains_pointer(rect.intersect(ui.max_rect()))
+        });
+        let id = ui.id().with("image-middle-pan");
+        let origin = ui.ctx().data_mut(|data| {
+            let origin = if pressed {
+                hovered
+            } else {
+                data.get_temp::<usize>(id)
+            };
+            if let Some(index) = origin.filter(|_| held && !drawing) {
+                data.insert_temp(id, index);
+            } else {
+                data.remove::<usize>(id);
+            }
+            origin
+        });
+        if drawing {
+            return false;
+        }
+        if let (Some(index), Some(pointer)) = (hovered, pointer) {
+            if scroll != 0.0 {
+                let image = images[index];
+                let old = zoomed(*self.zoom, *self.center);
+                *self.zoom = (*self.zoom * (scroll * 0.0035).exp()).clamp(1.0, 5.0);
+                let offset = (pointer - image.center()) / image.size();
+                let new_size = Vec2::splat(1.0 / *self.zoom);
+                *self.center =
+                    zoomed(*self.zoom, old.center() + offset * (old.size() - new_size)).center();
+            }
+        }
+        if let Some(image) = origin.and_then(|index| images.get(index)) {
+            if (held || released) && *self.zoom > 1.0 && image.is_positive() {
+                if !pressed {
+                    shift_image(*self.zoom, self.center, image.size(), delta);
+                }
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub fn zoomed(zoom: f32, center: Pos2) -> Rect {
@@ -113,21 +177,21 @@ pub fn pan_image(
     let response = ui.interact(area, ui.id().with(id), egui::Sense::drag());
     if response.dragged_by(egui::PointerButton::Primary) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        let window = zoomed(zoom, *center);
-        *center = zoomed(
-            zoom,
-            window.center() - response.drag_delta() / target.size() * window.size(),
-        )
-        .center();
+        shift_image(zoom, center, target.size(), response.drag_delta());
     } else if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 }
 
+fn shift_image(zoom: f32, center: &mut Pos2, size: Vec2, delta: Vec2) {
+    let window = zoomed(zoom, *center);
+    *center = zoomed(zoom, window.center() - delta / size * window.size()).center();
+}
+
 pub fn draw(
     ctx: &egui::Context,
     image: Option<&TextureHandle>,
-    framing: Framing<'_>,
+    mut framing: Framing<'_>,
     annotation: &crate::annotations::Annotations,
     curtain: Curtain,
     zoom: f32,
@@ -146,16 +210,20 @@ pub fn draw(
                     let avail = ui.max_rect();
                     let fitted = fit(avail, image.size_vec2() * framing.texture.size());
                     let rect = Rect::from_center_size(fitted.center(), fitted.size() * zoom);
-                    let visible = if let Some((center, magnification)) = framing.pan {
-                        pan_image(
-                            ui,
-                            rect.intersect(avail),
-                            rect,
-                            "zoom-plein-ecran",
-                            magnification,
-                            center,
-                        );
-                        zoomed(magnification, *center)
+                    let mut moving = false;
+                    let visible = if let Some(navigation) = &mut framing.navigation {
+                        moving = navigation.mouse(ui, &[rect]);
+                        if navigation.primary_pan && !moving {
+                            pan_image(
+                                ui,
+                                rect.intersect(avail),
+                                rect,
+                                "zoom-plein-ecran",
+                                *navigation.zoom,
+                                navigation.center,
+                            );
+                        }
+                        zoomed(*navigation.zoom, *navigation.center)
                     } else {
                         framing.visible
                     };
@@ -169,6 +237,9 @@ pub fn draw(
                     annotation.paint(&painter, source_rect(rect, visible));
                     if let Some(position) = &mut curtain_position {
                         reveal(ui, rect, position);
+                    }
+                    if moving {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                 }
             }
@@ -201,7 +272,7 @@ pub fn reveal(ui: &egui::Ui, image: Rect, fraction: &mut f32) {
         .on_hover_text("Glissez pour dévoiler la correction");
     if let Some(pointer) = response
         .interact_pointer_pos()
-        .filter(|_| response.dragged())
+        .filter(|_| response.dragged_by(egui::PointerButton::Primary))
     {
         *fraction = ((pointer.y - image.top()) / image.height()).clamp(0.0, 1.0);
     }
@@ -219,6 +290,76 @@ pub fn reveal(ui: &egui::Ui, image: Rect, fraction: &mut f32) {
 mod tests {
     use super::*;
     use egui::{CursorIcon, Event, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn mouse_wheel_zooms_about_the_pointer_and_middle_drag_tracks_outside_the_image() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::splat(360.0));
+        let image = Rect::from_min_size(Pos2::new(50.0, 50.0), Vec2::new(200.0, 150.0));
+        let mut center = CENTER;
+        let mut zoom = 1.0;
+        let mut pass = |events| {
+            let mut moving = false;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(viewport),
+                    events,
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        moving = Navigation {
+                            zoom: &mut zoom,
+                            center: &mut center,
+                            primary_pan: false,
+                        }
+                        .mouse(ui, &[image]);
+                    });
+                },
+            );
+            (zoom, center, moving)
+        };
+        let wheel = |lines| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, lines),
+            modifiers: Modifiers::NONE,
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Middle,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let outside = Pos2::new(25.0, 125.0);
+        let anchor = Pos2::new(105.0, 115.0);
+        pass(vec![]);
+        assert_eq!(pass(vec![Event::PointerMoved(outside), wheel(3.0)]).0, 1.0);
+        let (zoom, center, _) = pass(vec![Event::PointerMoved(anchor), wheel(3.0)]);
+        assert!(zoom > 1.0);
+        let visible = zoomed(zoom, center);
+        let uv_at_pointer = (anchor - image.min) / image.size();
+        assert!(
+            (visible.min + uv_at_pointer * visible.size()).distance(uv_at_pointer.to_pos2())
+                < 0.0001
+        );
+
+        assert!(!pass(vec![Event::PointerMoved(outside), press(outside, true)]).2);
+        assert_eq!(pass(vec![Event::PointerMoved(anchor)]).1, center);
+        pass(vec![press(anchor, false)]);
+        assert!(pass(vec![press(anchor, true)]).2);
+        let (zoom, moved, dragging) = pass(vec![Event::PointerMoved(outside)]);
+        assert!(dragging);
+        assert!(moved.x > center.x);
+        assert!(UV.contains_rect(zoomed(zoom, moved)));
+        pass(vec![press(outside, false)]);
+        assert_eq!(
+            pass(vec![Event::PointerMoved(anchor)]),
+            (zoom, moved, false)
+        );
+        let (zoom, center, _) = pass(vec![wheel(-100.0)]);
+        assert_eq!(zoom, 1.0);
+        assert_eq!(center, CENTER);
+    }
 
     #[test]
     fn zoom_pan_uses_hand_cursors_and_clamps_at_image_edges() {

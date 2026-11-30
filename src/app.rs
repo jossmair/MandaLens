@@ -7,7 +7,7 @@ use crate::{
     icons::{self, Icon},
     ocr,
     pipeline::{self, Noise, Pipeline, Settings, Threshold},
-    projection::{self, sub_rect, Curtain, Framing, CENTER, UV},
+    projection::{self, sub_rect, Curtain, Framing, Navigation, CENTER, UV},
     toolbars::{self, Bar},
     Options,
 };
@@ -1802,11 +1802,6 @@ impl App {
             }
             if pressed(Key::Num0) {
                 self.cfg.filters.zoom = 1.0;
-            }
-            let scroll = ctx.input(|i| i.raw_scroll_delta.y);
-            if scroll != 0.0 {
-                self.cfg.filters.zoom =
-                    (self.cfg.filters.zoom * (scroll * 0.002).exp()).clamp(1.0, 5.0);
             }
         }
     }
@@ -4467,7 +4462,8 @@ impl App {
             let drag = ui
                 .interact(image, ui.id().with("zone-photo"), egui::Sense::drag())
                 .on_hover_and_drag_cursor(egui::CursorIcon::Crosshair);
-            if drag.drag_started() {
+            let primary = egui::PointerButton::Primary;
+            if drag.drag_started_by(primary) {
                 self.selection = None;
                 self.selection_start = ui.input(|i| i.pointer.press_origin()).map(normalize);
             }
@@ -4475,11 +4471,11 @@ impl App {
                 let area = Rect::from_two_pos(start, normalize(pos));
                 if area.width() > 0.005 && area.height() > 0.005 {
                     self.selection = Some(area);
-                } else if drag.drag_stopped() {
+                } else if drag.drag_stopped_by(primary) {
                     self.selection = None;
                 }
             }
-            if drag.drag_stopped() {
+            if drag.drag_stopped_by(primary) {
                 self.selection_start = None;
                 if self.selection.is_some() {
                     self.selecting = false;
@@ -4857,6 +4853,12 @@ impl App {
                 } else {
                     (projection::fit(area, size(tex)), None)
                 };
+                let moving = Navigation {
+                    zoom: &mut self.cfg.filters.zoom,
+                    center: &mut self.zoom_center,
+                    primary_pan: false,
+                }
+                .mouse(ui, &[target, left.unwrap_or(Rect::NOTHING)]);
                 let can_pan = self.can_pan();
                 let separator = if comparison == Comparison::Separateur {
                     let x = target.left() + target.width() * self.split;
@@ -4879,14 +4881,16 @@ impl App {
                         response =
                             response.on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
                     }
-                    if let Some(p) = response.interact_pointer_pos() {
+                    if let Some(p) = response.interact_pointer_pos().filter(|_| {
+                        response.dragged_by(egui::PointerButton::Primary) || response.clicked()
+                    }) {
                         self.split = ((p.x - target.left()) / target.width()).clamp(0.0, 1.0);
                     }
                     Some(strip)
                 } else {
                     None
                 };
-                if can_pan {
+                if can_pan && !moving {
                     let zoom = self.cfg.filters.zoom;
                     let center = &mut self.zoom_center;
                     if let Some(strip) = separator {
@@ -4989,6 +4993,9 @@ impl App {
                         );
                     }
                 }
+                if moving {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
             });
     }
 
@@ -5026,7 +5033,7 @@ impl App {
                     Framing {
                         texture: if held { UV } else { self.display_uv },
                         visible: if held { UV } else { self.visible_uv() },
-                        pan: None,
+                        navigation: None,
                     },
                     &self.annotations,
                     self.curtain,
@@ -5167,6 +5174,7 @@ impl eframe::App for App {
             self.clear_selection();
         }
         let changed = old != self.cfg.filters || old_engine != self.cfg.engine;
+        let zoom_before_image = self.cfg.filters.zoom;
         if changed && self.last.is_some() {
             self.pending = true;
         }
@@ -5176,16 +5184,18 @@ impl eframe::App for App {
         }
         if fullscreen {
             let visible = self.visible_uv();
-            let pan = self
-                .can_pan()
-                .then_some((&mut self.zoom_center, self.cfg.filters.zoom));
+            let primary_pan = self.can_pan();
             projection::draw(
                 ctx,
                 self.after.as_ref(),
                 Framing {
                     texture: self.display_uv,
                     visible,
-                    pan,
+                    navigation: Some(Navigation {
+                        zoom: &mut self.cfg.filters.zoom,
+                        center: &mut self.zoom_center,
+                        primary_pan,
+                    }),
                 },
                 &self.annotations,
                 Curtain::Image,
@@ -5205,7 +5215,10 @@ impl eframe::App for App {
             self.toast(ctx);
         }
         self.projector(ctx);
-        self.persist(ctx, changed || zoom_changed);
+        self.persist(
+            ctx,
+            changed || zoom_changed || zoom_before_image != self.cfg.filters.zoom,
+        );
         if ctx.input(|i| i.viewport().close_requested()) {
             if let Some(dir) = &self.dir {
                 if let Err(error) = config::save(dir, &self.cfg) {

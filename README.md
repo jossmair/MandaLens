@@ -52,7 +52,7 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 
 La barre de gauche donne accès à la **Loupe pédagogique** et au **Cache progressif**. **F10** ouvre aussi le cache. Faites glisser la poignée vers le bas pour dévoiler la correction.
 
-Au-delà de **1×**, le pointeur devient une main sur l’image. Faites glisser l’image pour déplacer le cadrage en direct, en pause ou en plein écran.
+Tournez la **molette** sur l’image pour zoomer autour du pointeur. Maintenez le **bouton du milieu** et bougez la souris pour déplacer l’image zoomée, en direct, en pause ou en plein écran.
 
 **Espace** fige l’image. Dans la palette à droite de Pause, **Redresser la feuille** propose un cadrage automatique ou un réglage par quatre poignées. **Lire et copier** extrait le texte. Pour une expression mathématique, clique sur **Lire une formule** et encadre-la seule. Le résultat LaTeX se modifie avant de le copier.
 

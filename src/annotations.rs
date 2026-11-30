@@ -126,8 +126,12 @@ impl Annotations {
             self.draft = None;
             return;
         }
-        let pointer = response.interact_pointer_pos();
-        if (response.drag_started() || response.clicked())
+        let primary = egui::PointerButton::Primary;
+        let finishing = response.drag_stopped_by(primary) || response.clicked();
+        let pointer = response
+            .interact_pointer_pos()
+            .filter(|_| response.dragged_by(primary) || finishing);
+        if (response.drag_started_by(primary) || response.clicked())
             && pointer.is_some_and(|p| rect.contains(p))
         {
             if let Some(p) = pointer {
@@ -155,7 +159,7 @@ impl Annotations {
                 mark.points.push(p);
             }
         }
-        if (response.drag_stopped() || response.clicked()) && self.draft.is_some() {
+        if finishing && self.draft.is_some() {
             if let Some(mark) = self.draft.take() {
                 match mark.tool {
                     Tool::Laser => {}

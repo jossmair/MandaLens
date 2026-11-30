@@ -1,5 +1,10 @@
 # Journal des modifications
 
+## 0.17.11
+
+- Sur l’image, la molette zoome de 1× à 5× autour du pointeur, en direct, sur une image figée et en plein écran.
+- Maintenir le bouton du milieu permet de déplacer l’image zoomée. Le bouton gauche commande les annotations ou la sélection quand elles sont actives.
+
 ## 0.17.10
 
 - Pendant un glissement, l’icône se dessine dans son futur emplacement.
