@@ -34,6 +34,7 @@ pub struct Button<A> {
     pub id: &'static str,
     pub label: &'static str,
     pub home: Bar,
+    pub visible_by_default: bool,
     pub action: A,
 }
 
@@ -43,7 +44,7 @@ pub fn defaults<A>(catalogue: &[Button<A>]) -> Vec<Placement> {
         .map(|button| Placement {
             id: button.id.into(),
             bar: button.home,
-            visible: true,
+            visible: button.visible_by_default,
         })
         .collect()
 }
@@ -96,18 +97,21 @@ mod tests {
                 id: "photo",
                 label: "Photo",
                 home: Bar::Top,
+                visible_by_default: true,
                 action: (),
             },
             Button {
                 id: "phone",
                 label: "Téléphone",
                 home: Bar::Top,
+                visible_by_default: true,
                 action: (),
             },
             Button {
                 id: "zoom",
                 label: "Agrandir",
                 home: Bar::Frozen,
+                visible_by_default: true,
                 action: (),
             },
         ];

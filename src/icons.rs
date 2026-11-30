@@ -212,23 +212,29 @@ fn icon_image(texture: &TextureHandle, size: f32) -> egui::Image<'_> {
 }
 
 fn focus_mask_icon() -> RgbaImage {
-    RgbaImage::from_fn(80, 80, |x, y| {
-        let inner_corner = !(10..70).contains(&x) && !(16..64).contains(&y);
-        let pixel = if !(5..75).contains(&x) || !(10..70).contains(&y) || inner_corner {
+    let icon = RgbaImage::from_fn(160, 160, |x, y| {
+        let rounded = |half_width: f32, half_height: f32, radius: f32| {
+            let x = (x as f32 * 0.5 - 39.75).abs() - half_width + radius;
+            let y = (y as f32 * 0.5 - 39.75).abs() - half_height + radius;
+            x.max(0.0).hypot(y.max(0.0)) <= radius
+        };
+        let blue = (y / 5) as u8;
+        let pixel = if !rounded(36.0, 28.0, 8.0) {
             [0, 0, 0, 0]
-        } else if (23..57).contains(&x) && (26..54).contains(&y) {
-            if (27..53).contains(&x) && (30..50).contains(&y) {
-                [9, 52 + y as u8, 99 + y as u8, 255]
-            } else {
-                [0, 202, 246, 255]
-            }
-        } else if x <= 8 || x >= 71 || y <= 13 || y >= 66 {
-            [23, 69, 105, 255]
+        } else if !rounded(33.0, 25.0, 6.0) {
+            [28, 107, 168 - blue, 255]
+        } else if rounded(17.5, 13.0, 2.0) {
+            [9, 87 + blue, 143 + blue, 255]
+        } else if rounded(21.0, 16.5, 5.0) {
+            [25, 220 - blue / 2, 252, 255]
+        } else if x.abs_diff(80) + y.abs_diff(80) < 62 {
+            [13, 42, 72, 255]
         } else {
-            [239 - y as u8 / 3, 248 - y as u8 / 4, 252, 255]
+            [8, 27, 49, 255]
         };
         image::Rgba(pixel)
-    })
+    });
+    imageops::resize(&icon, 80, 80, imageops::FilterType::Triangle)
 }
 
 fn settings_icon() -> RgbaImage {

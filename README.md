@@ -50,7 +50,7 @@ Projetez une copie, annotez-la en direct et capturez le résultat depuis une web
 3. Ouvrez **MandaLens A.I.** et choisissez **Cahier HD** pour une copie ou un cahier. Double-cliquez sur l’image pour la copier.
 4. Dans **Options photo**, retrouvez les captures de la session et exportez-les dans un PDF.
 
-Dans la barre de gauche, **Isoler un rectangle** laisse une zone visible sur du blanc. Les quatre poignées permettent de retoucher la sélection. Le **Cache progressif** ou **F10** affiche un rideau blanc à déplacer pour dévoiler progressivement la correction. [Aperçu du masque rectangulaire](docs/media/mandalens-masque-0.17.12.png).
+Dans la barre de gauche, **Isoler un rectangle** laisse une zone visible sur du blanc. Les quatre poignées permettent de retoucher la sélection. Le **Cache progressif** ou **F10** affiche un rideau blanc à déplacer pour dévoiler progressivement la correction. [Aperçu du masque rectangulaire](docs/media/mandalens-pause-0.17.13.png).
 
 Tournez la **molette** sur l’image pour zoomer autour du pointeur. Maintenez le **bouton du milieu** et bougez la souris pour déplacer l’image zoomée, en direct, en pause ou en plein écran.
 

@@ -1,5 +1,10 @@
 # Journal des modifications
 
+## 0.17.13
+
+- L’icône **Isoler un rectangle** utilise du bleu nuit et du cyan.
+- La palette de l’image figée affiche 12 outils par défaut. Le contraste, le débruitage, les niveaux de gris et la retouche IA par zone peuvent être réaffichés dans **Paramètres → Barres d’outils → Image figée**. Les dispositions personnalisées sont reprises.
+
 ## 0.17.12
 
 - Le bouton **Isoler un rectangle**, au-dessus du cache progressif, laisse la zone choisie visible sur fond blanc. Quatre poignées permettent de redimensionner la zone après le tracé.

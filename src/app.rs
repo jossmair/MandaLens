@@ -111,6 +111,7 @@ fn toolbar_catalogue() -> &'static [ToolbarButton] {
                 id,
                 label,
                 home,
+                visible_by_default: true,
                 action: Action::Standard(icon),
             }));
         }
@@ -140,6 +141,13 @@ fn toolbar_catalogue() -> &'static [ToolbarButton] {
                     id,
                     label,
                     home: Bar::Frozen,
+                    visible_by_default: !matches!(
+                        tool,
+                        FrozenTool::Contrast
+                            | FrozenTool::Denoise
+                            | FrozenTool::Grayscale
+                            | FrozenTool::RegionRestore
+                    ),
                     action: Action::Frozen(tool),
                 }),
         );
@@ -150,11 +158,33 @@ fn toolbar_catalogue() -> &'static [ToolbarButton] {
                     id,
                     label,
                     home: Bar::Annotation,
+                    visible_by_default: true,
                     action: Action::Annotation(glyph),
                 }),
         );
         buttons
     })
+}
+
+fn compact_frozen_layout(placements: &mut [toolbars::Placement]) {
+    let catalogue = toolbar_catalogue()
+        .iter()
+        .filter(|button| button.home == Bar::Frozen);
+    let palette = placements.iter().filter(|entry| entry.bar == Bar::Frozen);
+    let old_default = palette.clone().all(|entry| entry.visible)
+        && palette
+            .map(|entry| entry.id.as_str())
+            .eq(catalogue.clone().map(|button| button.id));
+    if old_default {
+        for entry in placements
+            .iter_mut()
+            .filter(|entry| entry.bar == Bar::Frozen)
+        {
+            if let Some(button) = catalogue.clone().find(|button| button.id == entry.id) {
+                entry.visible = button.visible_by_default;
+            }
+        }
+    }
 }
 
 const COMPACT_COMMAND_HEIGHT: f32 = 42.0;
@@ -603,6 +633,10 @@ impl App {
         migrate_quality_profile(&mut cfg);
         let add_mask = !cfg.toolbars.iter().any(|entry| entry.id == "focus-mask");
         toolbars::reconcile(&mut cfg.toolbars, toolbar_catalogue());
+        if !cfg.compact_frozen_layout {
+            compact_frozen_layout(&mut cfg.toolbars);
+            cfg.compact_frozen_layout = true;
+        }
         if add_mask {
             toolbars::move_button(&mut cfg.toolbars, "focus-mask", Bar::Left, Some("reveal"));
         }
@@ -2084,7 +2118,7 @@ impl App {
             .map(|entry| entry.id.as_str())
             .eq(toolbar_catalogue()
                 .iter()
-                .filter(|button| button.home == bar)
+                .filter(|button| button.home == bar && button.visible_by_default)
                 .map(|button| button.id))
     }
 
@@ -2327,15 +2361,17 @@ impl App {
             return;
         }
 
+        let buttons = self.buttons_for(Bar::Frozen);
+        let default = self.original_layout(Bar::Frozen);
         let bounds = ctx.available_rect();
         let left = anchor.right() + 9.0;
-        let height = 378.0_f32.min((bounds.height() - 10.0).max(1.0));
+        let rows = buttons.len().div_ceil(2);
+        let height =
+            (rows as f32 * 45.0 + 12.0).min(378.0_f32.min((bounds.height() - 10.0).max(1.0)));
         let top = anchor
             .top()
             .min(bounds.bottom() - height - 5.0)
             .max(bounds.top());
-        let buttons = self.buttons_for(Bar::Frozen);
-        let default = self.original_layout(Bar::Frozen);
         let rail = egui::Area::new(id)
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(left - 88.0 * (1.0 - progress), top))
@@ -6785,6 +6821,28 @@ fn theme(ctx: &Context, light: bool) {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn frozen_palette_migration_compacts_the_old_default_and_retains_custom_order() {
+        let mut default = toolbars::defaults(toolbar_catalogue());
+        for entry in &mut default {
+            entry.visible = true;
+        }
+        compact_frozen_layout(&mut default);
+        let frozen = |placements: &[toolbars::Placement]| {
+            placements
+                .iter()
+                .filter(|entry| entry.bar == Bar::Frozen && entry.visible)
+                .count()
+        };
+        assert_eq!(frozen(&default), 12);
+        for entry in &mut default {
+            entry.visible = true;
+        }
+        toolbars::move_button(&mut default, "denoise", Bar::Frozen, Some("polish"));
+        compact_frozen_layout(&mut default);
+        assert_eq!(frozen(&default), 16);
+    }
 
     #[test]
     fn toolbar_editor_drags_to_exact_slots_and_toggles_visibility() {
