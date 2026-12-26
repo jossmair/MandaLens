@@ -1,3 +1,4 @@
+use crate::language::tr;
 use eframe::egui::{self, Color32, Pos2, Rect, TextureHandle, Vec2};
 use windows::{
     core::BOOL,
@@ -133,7 +134,7 @@ impl FocusMask {
                         egui::Sense::drag(),
                     )
                     .on_hover_and_drag_cursor(cursor)
-                    .on_hover_text("Glisser pour redimensionner");
+                    .on_hover_text(tr("Glisser pour redimensionner"));
                 if let Some(pointer) = response
                     .interact_pointer_pos()
                     .filter(|_| response.dragged_by(primary) || response.drag_stopped_by(primary))
@@ -419,7 +420,7 @@ pub fn reveal(ui: &egui::Ui, image: Rect, fraction: &mut f32) {
             egui::Sense::drag(),
         )
         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-        .on_hover_text("Glissez pour dévoiler la correction");
+        .on_hover_text(tr("Glissez pour dévoiler la correction"));
     if let Some(pointer) = response
         .interact_pointer_pos()
         .filter(|_| response.dragged_by(egui::PointerButton::Primary))

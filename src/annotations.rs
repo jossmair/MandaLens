@@ -1,3 +1,4 @@
+use crate::language::tr;
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use image::{Rgba, RgbaImage};
 
@@ -76,7 +77,7 @@ impl Annotations {
         ui.scope(|ui| {
             ui.spacing_mut().interact_size = egui::vec2(27.0, 21.0);
             ui.color_edit_button_srgba(&mut self.color)
-                .on_hover_text("Couleur personnalisée");
+                .on_hover_text(tr("Couleur personnalisée"));
         });
         ui.separator();
         ui.scope(|ui| {
@@ -89,7 +90,7 @@ impl Annotations {
                     .trailing_fill(true),
             )
             .labelled_by(value.id)
-            .on_hover_text("Épaisseur du trait");
+            .on_hover_text(tr("Épaisseur du trait"));
         });
         ui.separator();
     }

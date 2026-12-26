@@ -1,3 +1,4 @@
+use crate::language::{activate, tr, Language};
 use crate::{
     annotations::Annotations,
     capture::{self, android, Camera, Capture, Mode},
@@ -63,6 +64,8 @@ enum SettingsPage {
     Bars,
     Panel(Pane),
     System,
+    Appearance,
+    Projection,
 }
 
 #[derive(Clone, Copy)]
@@ -84,26 +87,26 @@ fn toolbar_catalogue() -> &'static [ToolbarButton] {
                 &[
                     ("capture", "Démarrer / arrêter la caméra", Icon::Play),
                     ("phone", "Téléphone Android", Icon::Phone),
+                    ("open", "Ouvrir une image", Icon::Folder),
                     ("photo", "Prendre une photo", Icon::Camera),
-                    ("ai", "MandaLens A.I.", Icon::Ai),
-                    ("image", "Réglages d’image", Icon::ImageSettings),
                     ("fullscreen", "Plein écran", Icon::Fullscreen),
                 ][..],
             ),
             (
                 Bar::Left,
                 &[
-                    ("source", "Caméra et résolution", Icon::Screen),
-                    ("open", "Ouvrir une image", Icon::Folder),
-                    ("photo-options", "Options photo", Icon::PhotoOptions),
-                    ("selection", "Capturer une zone", Icon::Crop),
                     ("freeze", "Figer / reprendre le direct", Icon::Pause),
+                    ("selection", "Capturer une zone", Icon::Crop),
+                    ("annotate", "Annoter", Icon::Pen),
+                    ("ai", "Améliorer l’image", Icon::Ai),
+                    ("image", "Réglages d’image", Icon::ImageSettings),
                     ("rotate", "Tourner l’image de 90°", Icon::Rotate),
                     ("compare", "Comparer à l’original", Icon::Compare),
-                    ("annotate", "Annoter", Icon::Pen),
                     ("loupe", "Loupe pédagogique", Icon::Loupe),
                     ("focus-mask", "Isoler un rectangle", Icon::FocusMask),
                     ("reveal", "Cache progressif", Icon::Reveal),
+                    ("source", "Caméra et résolution", Icon::Screen),
+                    ("photo-options", "Options photo", Icon::PhotoOptions),
                 ][..],
             ),
         ] {
@@ -111,7 +114,7 @@ fn toolbar_catalogue() -> &'static [ToolbarButton] {
                 id,
                 label,
                 home,
-                visible_by_default: true,
+                visible_by_default: !matches!(id, "source" | "photo-options"),
                 action: Action::Standard(icon),
             }));
         }
@@ -174,7 +177,7 @@ const QUALITY_MODES: [(&str, &str, &str, Icon); 3] = [
     (
         DIRECT_PROFILE,
         "Direct net",
-        "Éclaircit les ombres et rend les traits plus lisibles.",
+        "Pour écrire ou bouger sous la caméra.",
         Icon::Live,
     ),
     (
@@ -186,7 +189,7 @@ const QUALITY_MODES: [(&str, &str, &str, Icon); 3] = [
     (
         "hd-ultra",
         "Ultra HD",
-        "Fusionne plusieurs vues et fige la page.",
+        "Fige la page pour mieux lire les détails.",
         Icon::Fusion,
     ),
 ];
@@ -643,6 +646,40 @@ impl App {
         }
         let add_mask = !cfg.toolbars.iter().any(|entry| entry.id == "focus-mask");
         let add_handwriting = !cfg.toolbars.iter().any(|entry| entry.id == "handwriting");
+        let follows_previous_layout = |bar, ids: &[&str]| {
+            cfg.toolbars
+                .iter()
+                .filter(|item| item.bar == bar)
+                .all(|item| item.visible)
+                && cfg
+                    .toolbars
+                    .iter()
+                    .filter(|item| item.bar == bar)
+                    .map(|item| item.id.as_str())
+                    .eq(ids.iter().copied())
+        };
+        if follows_previous_layout(
+            Bar::Top,
+            &["capture", "phone", "photo", "ai", "image", "fullscreen"],
+        ) && follows_previous_layout(
+            Bar::Left,
+            &[
+                "source",
+                "open",
+                "photo-options",
+                "selection",
+                "freeze",
+                "rotate",
+                "compare",
+                "annotate",
+                "loupe",
+                "focus-mask",
+                "reveal",
+            ],
+        ) {
+            cfg.toolbars
+                .retain(|entry| !matches!(entry.bar, Bar::Top | Bar::Left));
+        }
         toolbars::reconcile(&mut cfg.toolbars, toolbar_catalogue());
         if add_handwriting {
             toolbars::move_button(
@@ -1092,7 +1129,7 @@ impl App {
             fullscreen: opts.fullscreen,
             diagnostic: opts.diagnostic,
             settings_open: false,
-            settings_page: SettingsPage::Bars,
+            settings_page: SettingsPage::Panel(Pane::Source),
             status: "Recherche des périphériques…".into(),
             notice,
             events: vec![],
@@ -2022,7 +2059,7 @@ impl App {
                     [30.0, 32.0],
                     egui::Button::new(egui::RichText::new(symbol).size(17.0)),
                 )
-                .on_hover_text(label)
+                .on_hover_text(tr(label))
                 .clicked()
             {
                 ctx.send_viewport_cmd(command);
@@ -2052,7 +2089,7 @@ impl App {
             .show(ctx, |ui| {
                 chrome(ctx, 10, 6).corner_radius(7).show(ui, |ui| {
                     ui.set_max_width((ctx.screen_rect().width() - 40.0).min(470.0));
-                    ui.label(&self.notice);
+                    ui.label(tr(&self.notice));
                 });
             });
     }
@@ -2185,7 +2222,7 @@ impl App {
                             .iter()
                             .find(|(id, _, _, _)| *id == self.cfg.profile)
                             .map_or_else(
-                                || "MandaLens A.I. · F9".into(),
+                                || "Améliorer l’image · F9".into(),
                                 |(_, title, _, _)| format!("MandaLens A.I. · {title} · F9"),
                             );
                         &ai_label
@@ -2279,7 +2316,7 @@ impl App {
         let mut pause = None;
         let default = self.original_layout(Bar::Left);
         for button in self.buttons_for(Bar::Left) {
-            if default && button.id == "selection" {
+            if default && matches!(button.id, "ai" | "loupe") {
                 ui.separator();
             }
             if let Some(rect) = self.toolbar_button(ctx, ui, button, 39.0) {
@@ -2548,7 +2585,7 @@ impl App {
                     } else {
                         control_label(ui, Icon::FrozenStraighten, "Redresser la feuille");
                         if let Some(corners) = self.frozen_edits.corner_draft {
-                            ui.label("Vérifie les coins, puis applique.");
+                            ui.label(tr("Vérifie les coins, puis applique."));
                             let apply =
                                 icons::named_button(ui, Icon::FrozenStraighten, "Appliquer");
                             if ui
@@ -2560,7 +2597,7 @@ impl App {
                                 self.corner_preview = None;
                                 self.render_frozen("Feuille redressée");
                             }
-                            if ui.button("Annuler l’ajustement").clicked() {
+                            if ui.button(tr("Annuler l’ajustement")).clicked() {
                                 self.frozen_edits.corner_draft = None;
                                 self.corner_preview = None;
                             }
@@ -2574,7 +2611,7 @@ impl App {
                     }
                     if self.frozen_edits.angle.is_some()
                         && tool == FrozenTool::Angle
-                        && ui.button("Reprendre l’angle d’origine").clicked()
+                        && ui.button(tr("Reprendre l’angle d’origine")).clicked()
                     {
                         self.frozen_edits.angle = None;
                         self.render_frozen("");
@@ -2638,14 +2675,14 @@ impl App {
                     Pane::Ocr => Icon::TextWord,
                 },
             );
-            ui.heading(match self.last_pane {
+            ui.heading(tr(match self.last_pane {
                 Pane::Source => "Source vidéo",
                 Pane::Android => "Téléphone Android",
                 Pane::Photo => "Prise de photo",
-                Pane::Image => "Réglages",
-                Pane::Advanced => "MandaLens A.I.",
+                Pane::Image => "Ajuster l’image",
+                Pane::Advanced => "Améliorer l’image",
                 Pane::Ocr => "Lire et copier",
-            });
+            }));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons::chevron(
                     ui,
@@ -2696,26 +2733,69 @@ impl App {
             }
             Pane::Image => {}
         }
-        ui.add_space(6.0);
-        let tab_id = ui.id().with("type-de-réglages");
-        let mut image_tab = ui.data(|data| data.get_temp::<bool>(tab_id).unwrap_or(false));
-        ui.horizontal(|ui| {
-            let presets = icons::named_button(ui, Icon::Document, "Profils").selected(!image_tab);
-            if ui.add(presets).clicked() {
-                image_tab = false;
-            }
-            let adjustments =
-                icons::named_button(ui, Icon::Sliders, "Ajustements").selected(image_tab);
-            if ui.add(adjustments).clicked() {
-                image_tab = true;
-            }
-        });
-        ui.data_mut(|data| data.insert_temp(tab_id, image_tab));
-        ui.separator();
-        if !image_tab {
-            self.profile_options(ui);
-            return;
+        self.image_controls(ui, false);
+    }
+
+    fn image_controls(&mut self, ui: &mut egui::Ui, in_settings: bool) {
+        if in_settings {
+            let f = &mut self.cfg.filters;
+            let defaults = Settings::default();
+            control_card(ui, |ui| {
+                adjustment(
+                    ui,
+                    "Luminosité",
+                    &mut f.brightness,
+                    -0.6..=0.65,
+                    defaults.brightness,
+                );
+                ui.separator();
+                adjustment(
+                    ui,
+                    "Contraste",
+                    &mut f.contrast,
+                    0.45..=2.1,
+                    defaults.contrast,
+                );
+                ui.separator();
+                adjustment(
+                    ui,
+                    "Réduction des ombres",
+                    &mut f.shadows,
+                    0.0..=1.0,
+                    defaults.shadows,
+                );
+                ui.separator();
+                adjustment(ui, "Netteté", &mut f.sharpen, 0.0..=2.0, defaults.sharpen);
+            });
+        } else {
+            control_card(ui, |ui| {
+                let f = &mut self.cfg.filters;
+                percent_slider(ui, &mut f.brightness, -0.6..=0.65, "Luminosité");
+                percent_slider(ui, &mut f.contrast, 0.45..=2.1, "Contraste");
+                percent_slider(ui, &mut f.shadows, 0.0..=1.0, "Réduction des ombres");
+                percent_slider(ui, &mut f.sharpen, 0.0..=2.0, "Netteté");
+            });
         }
+        if tool_row(
+            ui,
+            Icon::FrozenReset,
+            "Réinitialiser les filtres",
+            true,
+            false,
+        )
+        .clicked()
+        {
+            self.samples.clear();
+            self.burst = None;
+            self.frozen_edits = FrozenEdits::default();
+            change_quality_profile(&mut self.cfg, "original");
+            self.cfg.filters.intensity = Settings::default().intensity;
+        }
+        ui.collapsing(tr("Profils"), |ui| self.profile_options(ui));
+        ui.collapsing(tr("Réglages avancés"), |ui| self.image_details(ui));
+    }
+
+    fn image_details(&mut self, ui: &mut egui::Ui) {
         choices(
             ui,
             "mode-affichage",
@@ -2728,15 +2808,8 @@ impl App {
             ],
         );
         slider(ui, &mut self.cfg.filters.zoom, 1.0..=5.0, "Zoom");
-        if ui.button("Réinitialiser les filtres").clicked() {
-            self.set_profile("original");
-        }
         let s = &mut self.cfg.filters;
-        slider(ui, &mut s.brightness, -0.6..=0.65, "Luminosité");
         slider(ui, &mut s.highlight_recovery, 0.0..=1.0, "Hautes lumières");
-        slider(ui, &mut s.contrast, 0.45..=2.1, "Contraste");
-        slider(ui, &mut s.sharpen, 0.0..=2.0, "Netteté");
-        slider(ui, &mut s.shadows, 0.0..=1.0, "Suppression des ombres");
         slider(ui, &mut s.clahe, 0.0..=1.0, "Contraste local");
         slider(ui, &mut s.gamma, 0.4..=2.6, "Gamma");
         choices(
@@ -2750,20 +2823,20 @@ impl App {
                 (Noise::Bilateral, "Bilatéral"),
             ],
         );
-        ui.checkbox(&mut s.automatic, "Optimisation continue");
+        ui.checkbox(&mut s.automatic, tr("Optimisation continue"));
         ui.add_enabled_ui(s.automatic || s.levels || s.white_balance, |ui| {
-            ui.checkbox(&mut s.locked, "Verrouiller les réglages automatiques");
+            ui.checkbox(&mut s.locked, tr("Verrouiller les réglages automatiques"));
         });
-        ui.collapsing("Réglages experts", |ui| {
-            ui.checkbox(&mut s.levels, "Niveaux automatiques");
-            ui.checkbox(&mut s.white_balance, "Balance des blancs automatique");
+        ui.collapsing(tr("Réglages experts"), |ui| {
+            ui.checkbox(&mut s.levels, tr("Niveaux automatiques"));
+            ui.checkbox(&mut s.white_balance, tr("Balance des blancs automatique"));
             slider(ui, &mut s.temperature, -1.0..=1.0, "Température");
             slider(ui, &mut s.tint, -1.0..=1.0, "Teinte");
             slider(ui, &mut s.saturation, 0.0..=2.0, "Saturation");
-            ui.checkbox(&mut s.grayscale, "Niveaux de gris");
-            ui.checkbox(&mut s.invert, "Inverser les couleurs");
+            ui.checkbox(&mut s.grayscale, tr("Niveaux de gris"));
+            ui.checkbox(&mut s.invert, tr("Inverser les couleurs"));
             slider(ui, &mut s.clip, 1.0..=8.0, "Limite CLAHE");
-            ui.add(egui::Slider::new(&mut s.tile, 16..=256).text("Taille des régions"));
+            ui.add(egui::Slider::new(&mut s.tile, 16..=256).text(tr("Taille des régions")));
             slider(ui, &mut s.radius, 0.4..=5.0, "Rayon de netteté");
             slider(ui, &mut s.edge, 0.0..=16.0, "Seuil de netteté");
             choices(
@@ -2780,7 +2853,7 @@ impl App {
                     (Threshold::Niblack, "Niblack"),
                 ],
             );
-            ui.add(egui::Slider::new(&mut s.window, 3..=151).text("Fenêtre locale"));
+            ui.add(egui::Slider::new(&mut s.window, 3..=151).text(tr("Fenêtre locale")));
             slider(ui, &mut s.sensitivity, 0.0..=28.0, "Sensibilité");
             slider(ui, &mut s.binary_mix, 0.0..=1.0, "Mélange du seuillage");
             choices(
@@ -2794,25 +2867,25 @@ impl App {
                     (4.0, "×4"),
                 ],
             );
-            ui.checkbox(&mut s.lanczos, "Interpolation Lanczos");
+            ui.checkbox(&mut s.lanczos, tr("Interpolation Lanczos"));
         });
-        ui.collapsing("Perspective", |ui| {
+        ui.collapsing(tr("Perspective"), |ui| {
         let s = &mut self.cfg.filters;
-        ui.checkbox(&mut s.perspective,"Redresser la feuille");
-        if ui.add_enabled(self.last.is_some(),egui::Button::new("Détecter les coins et les verrouiller"))
-            .on_hover_text("Cherche une feuille claire sur un fond plus sombre. Les coins restent fixes après la détection.").clicked() {
+        ui.checkbox(&mut s.perspective,tr("Redresser la feuille"));
+        if ui.add_enabled(self.last.is_some(),egui::Button::new(tr("Détecter les coins et les verrouiller")))
+            .on_hover_text(tr("Cherche une feuille claire sur un fond plus sombre. Les coins restent fixes après la détection.")).clicked() {
             if let Some(corners) = self.last.as_ref().and_then(|(input,_)|crate::perspective::detect(input)) {
                 s.corners = corners;
                 s.perspective = true;
             } else { self.notice = "Aucun contour de feuille suffisamment net".into(); }
         }
         for (i,name) in ["Haut gauche","Haut droit","Bas droit","Bas gauche"].into_iter().enumerate() {
-            ui.label(name);
+            ui.label(tr(name));
             slider(ui,&mut s.corners[i][0],0.0..=1.0,"Horizontal");
             slider(ui,&mut s.corners[i][1],0.0..=1.0,"Vertical");
         }
-        if !crate::perspective::valid(s.corners) { ui.label("Les coins doivent former un quadrilatère convexe."); }
-        if ui.button("Réinitialiser les coins").clicked() { s.corners = crate::perspective::FRAME; }
+        if !crate::perspective::valid(s.corners) { ui.label(tr("Les coins doivent former un quadrilatère convexe.")); }
+        if ui.button(tr("Réinitialiser les coins")).clicked() { s.corners = crate::perspective::FRAME; }
     });
     }
 
@@ -2826,8 +2899,8 @@ impl App {
             ],
         );
         ui.add_space(8.0);
-        ui.collapsing("Autres profils", |ui| {
-            ui.label("Documents");
+        ui.collapsing(tr("Autres profils"), |ui| {
+            ui.label(tr("Documents"));
             self.profile_rows(
                 ui,
                 &[
@@ -2837,7 +2910,7 @@ impl App {
                     ("mandapaper", Icon::TextWord),
                 ],
             );
-            ui.label("Éclairage et détail");
+            ui.label(tr("Éclairage et détail"));
             self.profile_rows(
                 ui,
                 &[
@@ -2847,10 +2920,10 @@ impl App {
                     ("accessibilite", Icon::Resolution),
                 ],
             );
-            ui.label("Activités");
+            ui.label(tr("Activités"));
             self.profile_rows(ui, &[("geometrie", Icon::Crop), ("sciences", Icon::Camera)]);
         });
-        ui.collapsing("Mes profils", |ui| self.custom(ui));
+        ui.collapsing(tr("Mes profils"), |ui| self.custom(ui));
     }
 
     fn profile_rows(&mut self, ui: &mut egui::Ui, rows: &[(&str, Icon)]) {
@@ -2890,37 +2963,25 @@ impl App {
             }
             ui.add_space(4.);
         }
-        if self.cfg.profile == DIRECT_PROFILE && self.cfg.filters.neural_live {
-            if let Some(status) = self
-                .output
-                .as_ref()
-                .filter(|frame| frame.generation == self.generation)
-                .and_then(|frame| frame.model.as_deref())
-            {
-                ui.small(status);
-            }
+        if QUALITY_MODES.iter().any(|mode| mode.0 == self.cfg.profile) {
+            percent_slider(ui, &mut self.cfg.filters.intensity, 0..=100, "Intensité");
         }
-        ui.add_space(9.0);
-        percent_slider(
-            ui,
-            &mut self.cfg.filters.intensity,
-            0..=100,
-            "Intensité de l’amélioration",
-        );
         if self.cfg.filters.student_paper && !self.cfg.filters.classic_paper {
             ui.checkbox(
                 &mut self.cfg.filters.auto_document,
-                "Recadrer la feuille automatiquement",
+                tr("Recadrer la feuille automatiquement"),
             )
-            .on_hover_text("Posez la feuille entière sur un fond mat et plus sombre.");
+            .on_hover_text(tr(
+                "Posez la feuille entière sur un fond mat et plus sombre.",
+            ));
             if self.cfg.filters.auto_document
                 && self.output.as_ref().is_some_and(|out| out.page_cropped)
             {
-                ui.small("Feuille recadrée et redressée");
+                ui.small(tr("Feuille recadrée et redressée"));
             }
         }
         if self.cfg.profile == "hd-paper" {
-            ui.collapsing("Type de copie", |ui| {
+            ui.collapsing(tr("Type de copie"), |ui| {
                 let f = &mut self.cfg.filters;
                 let old = f.paper_style;
                 choices(
@@ -2975,47 +3036,48 @@ impl App {
                     .filter(|output| output.generation == self.generation)
                     .map_or(0, |output| output.observations);
                 ui.label(format!("Acquisition · {count} / {n} vues stables"));
-                if ui.button("Annuler la série").clicked() {
+                if ui.button(tr("Annuler la série")).clicked() {
                     self.burst = None;
                     self.samples.clear();
                     self.cfg.filters.fusion_frames = 0;
                 }
             } else if (self.frozen || self.test.is_some() || !self.wanted) && self.last.is_some() {
                 if self.pending || self.busy {
-                    ui.label("Traitement Ultra HD en cours…");
+                    ui.label(tr("Traitement Ultra HD en cours…"));
                 } else if let Some(frame) = &self.output {
                     let (w, h) = frame.output.dimensions();
                     let count = frame.observations;
                     let noun = if count == 1 { "vue" } else { "vues" };
                     ui.strong(format!("{w} × {h} · {count} {noun}"));
                     if let Some(message) = &frame.model {
-                        ui.small(message);
+                        ui.small(tr(message));
                     }
                 }
-                if self.wanted && ui.button("Nouvelle série").clicked() {
+                if self.wanted && ui.button(tr("Nouvelle série")).clicked() {
                     self.frozen = false;
                     self.start_ultra_capture();
                 }
             } else if self.wanted {
-                if ui.button("Lancer Ultra HD").clicked() {
+                if ui.button(tr("Lancer Ultra HD")).clicked() {
                     self.start_ultra_capture();
                 }
             } else {
-                ui.small("Démarrez la caméra ou ouvrez une image.");
+                ui.small(tr("Démarrez la caméra ou ouvrez une image."));
             }
         }
-        ui.collapsing("Ajuster l’image", |ui| {
-            let f = &mut self.cfg.filters;
-            percent_slider(ui, &mut f.brightness, -0.4..=0.45, "Lumière");
-            percent_slider(ui, &mut f.shadows, 0.0..=1.0, "Réduction des ombres");
-            let label = if f.student_paper {
-                "Netteté de l’écriture"
-            } else {
-                "Netteté"
-            };
-            percent_slider(ui, &mut f.sharpen, 0.0..=0.6, label);
+        let compare = icons::named_button(ui, Icon::Compare, "Comparer avec l’original")
+            .selected(self.cfg.comparison != Comparison::Amelioree);
+        if ui.add(compare).clicked() {
+            self.toggle_comparison();
+        }
+        ui.collapsing(tr("Expert"), |ui| {
+            self.neural_options(ui);
+            self.advanced_options(ui);
         });
-        ui.collapsing("Netteté et résolution IA", |ui| {
+    }
+
+    fn neural_options(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing(tr("Netteté et résolution IA"), |ui| {
             use crate::{restoration::Model as Restore, sr::Model as Sr};
             control_label(ui, Icon::Resolution, "Agrandir l’image");
             let f = &mut self.cfg.filters;
@@ -3039,7 +3101,7 @@ impl App {
                 f.threshold = Threshold::Aucun;
             }
             if matches!(f.neural_model, Sr::Fsrcnn | Sr::EspcnX2) {
-                ui.checkbox(&mut f.neural_live, "Essayer en direct");
+                ui.checkbox(&mut f.neural_live, tr("Essayer en direct"));
             }
             let model = f.restoration;
             for (option, icon, label, tooltip) in [
@@ -3064,7 +3126,7 @@ impl App {
             ] {
                 if option.installed()
                     && tool_row(ui, icon, label, true, model == option)
-                        .on_hover_text(tooltip)
+                        .on_hover_text(tr(tooltip))
                         .clicked()
                 {
                     self.cfg.filters.restoration = if model == option {
@@ -3076,7 +3138,7 @@ impl App {
                 }
             }
             if self.cfg.filters.neural_model == Sr::Span && !Restore::Span.installed() {
-                ui.small("Modèle SPAN absent du dossier neural.");
+                ui.small(tr("Modèle SPAN absent du dossier neural."));
             }
             if self.cfg.filters.neural_model == Sr::Span
                 && self.wanted
@@ -3097,15 +3159,9 @@ impl App {
                 .as_ref()
                 .and_then(|frame| frame.model.as_deref())
             {
-                ui.small(status);
+                ui.small(tr(status));
             }
         });
-        let compare = icons::named_button(ui, Icon::Compare, "Comparer avec l’original")
-            .selected(self.cfg.comparison != Comparison::Amelioree);
-        if ui.add(compare).clicked() {
-            self.toggle_comparison();
-        }
-        ui.collapsing("Expert", |ui| self.advanced_options(ui));
     }
 
     fn advanced_options(&mut self, ui: &mut egui::Ui) {
@@ -3132,7 +3188,11 @@ impl App {
                             Icon::Document
                         },
                     );
-                    ui.label(egui::RichText::new("Restaurer l’image").size(16.0).strong());
+                    ui.label(
+                        egui::RichText::new(tr("Restaurer l’image"))
+                            .size(16.0)
+                            .strong(),
+                    );
                 });
                 ui.add_space(3.0);
                 choices(
@@ -3165,7 +3225,7 @@ impl App {
                 ui.horizontal(|ui| {
                     icons::emblem(ui, Icon::Resolution);
                     ui.label(
-                        egui::RichText::new("Augmenter la résolution")
+                        egui::RichText::new(tr("Augmenter la résolution"))
                             .size(16.0)
                             .strong(),
                     );
@@ -3200,9 +3260,9 @@ impl App {
             self.set_simple_image_options(restore, large);
         }
         if restore != Restore::Aucun && !restore.installed() {
-            ui.label(
+            ui.label(tr(
                 "Modèle absent. Lance MandaLens depuis le dossier du ZIP entièrement décompressé.",
-            );
+            ));
         }
         ui.add_space(10.0);
         let width = ui.available_width();
@@ -3240,7 +3300,7 @@ impl App {
             }
             let copy = ui
                 .add_enabled_ui(idle, |ui| {
-                    ui.add_sized([width, 32.0], egui::Button::new("Copie d’élève"))
+                    ui.add_sized([width, 32.0], egui::Button::new(tr("Copie d’élève")))
                         .clicked()
                 })
                 .inner;
@@ -3249,10 +3309,10 @@ impl App {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if self.text_base.is_some() && ui.button("Retour au document").clicked() {
+            if self.text_base.is_some() && ui.button(tr("Retour au document")).clicked() {
                 self.return_text_document();
             }
-            if self.frozen && self.wanted && ui.button("Reprendre le direct").clicked() {
+            if self.frozen && self.wanted && ui.button(tr("Reprendre le direct")).clicked() {
                 self.freeze();
             }
             if self.after.is_some() {
@@ -3282,7 +3342,7 @@ impl App {
                 && (!self.wanted || self.frozen)
                 && (restore != Restore::Aucun || large != SuperResolution::Aucun)
             {
-                ui.label("Calcul en cours…");
+                ui.label(tr("Calcul en cours…"));
             } else {
                 let (w, h) = result.original.dimensions();
                 let (out_w, out_h) = result.output.dimensions();
@@ -3301,15 +3361,15 @@ impl App {
                         format!("Agrandissement IA · {w} × {h} → {out_w} × {out_h}"),
                     );
                 } else {
-                    ui.label(format!("Image affichée · {out_w} × {out_h}"));
+                    ui.label(format!("{} · {out_w} × {out_h}", tr("Image affichée")));
                 }
                 if let Some(status) = &result.model {
-                    ui.label(egui::RichText::new(status).small().weak());
+                    ui.label(egui::RichText::new(tr(status)).small().weak());
                 }
             }
         }
         ui.add_space(6.0);
-        egui::CollapsingHeader::new("Réglages avancés")
+        egui::CollapsingHeader::new(tr("Réglages avancés"))
             .id_salt("image-expert-v14")
             .show(ui, |ui| {
                 self.expert_options(ui);
@@ -3376,7 +3436,7 @@ impl App {
     fn expert_options(&mut self, ui: &mut egui::Ui) {
         use crate::engine::Mode;
         let settings = &mut self.cfg.filters;
-        ui.label("Ajustement automatique");
+        ui.label(tr("Ajustement automatique"));
         choices(
             ui,
             "engine-auto",
@@ -3391,13 +3451,13 @@ impl App {
         );
         ui.horizontal(|ui| {
             icons::emblem(ui, Icon::Fusion);
-            ui.label("Stabiliser le bruit en vidéo");
+            ui.label(tr("Stabiliser le bruit en vidéo"));
         });
         slider(ui, &mut settings.temporal, 0.0..=1.0, "Intensité");
         ui.separator();
         use crate::restoration::Model as Restore;
         ui.add_enabled_ui(settings.engine_mode != Mode::Fidelite, |ui| {
-            ui.label("Restauration neuronale");
+            ui.label(tr("Restauration neuronale"));
             choices(
                 ui,
                 "restoration",
@@ -3418,11 +3478,13 @@ impl App {
                 .filter(|(model, _)| *model == Restore::Aucun || model.installed()),
             );
             if settings.restoration != Restore::Aucun && !settings.restoration.installed() {
-                ui.label("Graphe absent du dossier neural. Voir le guide des modèles.");
+                ui.label(tr(
+                    "Graphe absent du dossier neural. Voir le guide des modèles.",
+                ));
             }
         });
         ui.separator();
-        ui.label("Taille de l’image enregistrée");
+        ui.label(tr("Taille de l’image enregistrée"));
         let old_size = settings.output_height;
         choices(
             ui,
@@ -3439,7 +3501,7 @@ impl App {
             settings.neural = false;
             settings.neural_model = crate::sr::Model::Aucun;
         }
-        ui.label("Agrandissement par IA");
+        ui.label(tr("Agrandissement par IA"));
         ui.add_enabled_ui(settings.engine_mode != Mode::Fidelite, |ui| {
             let mut model = neural_model(settings);
             let previous = model;
@@ -3472,7 +3534,7 @@ impl App {
                 model,
                 crate::sr::Model::Fsrcnn | crate::sr::Model::Espcn | crate::sr::Model::EspcnX2
             ) {
-                ui.checkbox(&mut settings.neural_live, "Essayer en direct");
+                ui.checkbox(&mut settings.neural_live, tr("Essayer en direct"));
                 ui.label(format!(
                     "CPU · {} pixels max. en direct · plafond GPU supérieur",
                     model.pixel_limit(false)
@@ -3487,11 +3549,11 @@ impl App {
         });
         if restoration_model(&self.cfg.filters).is_text()
             && self.output.is_some()
-            && ui.button("Restaurer une zone de texte").clicked()
+            && ui.button(tr("Restaurer une zone de texte")).clicked()
         {
             self.start_text_region();
         }
-        if self.text_base.is_some() && ui.button("Retour au document").clicked() {
+        if self.text_base.is_some() && ui.button(tr("Retour au document")).clicked() {
             self.return_text_document();
         }
         if let Some(output) = &self.output {
@@ -3580,11 +3642,11 @@ impl App {
             }
         }
         ui.text_edit_singleline(&mut self.profile_name)
-            .on_hover_text("Nom du profil");
+            .on_hover_text(tr("Nom du profil"));
         let name = self.profile_name.trim().to_owned();
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!name.is_empty(), egui::Button::new("Enregistrer"))
+                .add_enabled(!name.is_empty(), egui::Button::new(tr("Enregistrer")))
                 .clicked()
             {
                 self.cfg
@@ -3596,7 +3658,7 @@ impl App {
                 if ui
                     .add_enabled(
                         !name.is_empty() && old != name && !self.cfg.custom.contains_key(&name),
-                        egui::Button::new("Renommer"),
+                        egui::Button::new(tr("Renommer")),
                     )
                     .clicked()
                 {
@@ -3606,7 +3668,7 @@ impl App {
                     }
                 }
             }
-            if ui.button("Exporter").clicked() {
+            if ui.button(tr("Exporter")).clicked() {
                 if let Some(file) = rfd::FileDialog::new()
                     .add_filter("Profil JSON", &["json"])
                     .set_file_name("profil-mandalens.json")
@@ -3620,7 +3682,7 @@ impl App {
                     }
                 }
             }
-            if ui.button("Importer").clicked() {
+            if ui.button(tr("Importer")).clicked() {
                 if let Some(file) = rfd::FileDialog::new()
                     .add_filter("Profil JSON", &["json"])
                     .pick_file()
@@ -3661,69 +3723,149 @@ impl App {
         if !self.settings_open {
             return;
         }
-        let mut open = self.settings_open;
-        egui::Window::new("Paramètres de MandaLens")
-            .id(egui::Id::new("parametres-mandalens"))
+        let mut open = true;
+        let size = (ctx.screen_rect().size() - egui::vec2(48.0, 76.0))
+            .min(egui::vec2(960.0, 610.0))
+            .max(egui::vec2(260.0, 180.0));
+        egui::Window::new(tr("Paramètres de MandaLens"))
+            .id(egui::Id::new("mandalens-settings-hub"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .collapsible(false)
-            .default_size(egui::vec2(750.0, 600.0))
+            .fixed_size(size)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (page, icon, label) in [
-                        (SettingsPage::Bars, Icon::Sliders, "Barres d’outils"),
-                        (SettingsPage::Panel(Pane::Source), Icon::Screen, "Caméra"),
-                        (SettingsPage::Panel(Pane::Android), Icon::Phone, "Téléphone"),
-                        (SettingsPage::Panel(Pane::Photo), Icon::Camera, "Photo"),
-                        (
-                            SettingsPage::Panel(Pane::Image),
-                            Icon::ImageSettings,
-                            "Image",
-                        ),
-                        (
-                            SettingsPage::Panel(Pane::Advanced),
-                            Icon::Ai,
-                            "MandaLens A.I.",
-                        ),
-                        (SettingsPage::Panel(Pane::Ocr), Icon::TextWord, "OCR"),
-                        (SettingsPage::System, Icon::Gear, "Système"),
-                    ] {
-                        if icons::settings_tab(ui, icon, label, self.settings_page == page)
-                            .clicked()
-                        {
-                            self.settings_page = page;
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                ui.separator();
-                let key = match self.settings_page {
-                    SettingsPage::Bars => "barres",
-                    SettingsPage::Panel(Pane::Source) => "source",
-                    SettingsPage::Panel(Pane::Android) => "telephone",
-                    SettingsPage::Panel(Pane::Photo) => "photo",
-                    SettingsPage::Panel(Pane::Image) => "image",
-                    SettingsPage::Panel(Pane::Advanced) => "ia",
-                    SettingsPage::Panel(Pane::Ocr) => "ocr",
-                    SettingsPage::System => "systeme",
+                // Intrinsic widths of individual pages must never resize the dialog.
+                let (_, bounds) = ui.allocate_space(size);
+                let mut shell = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+                shell.shrink_clip_rect(bounds);
+                let ui = &mut shell;
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                ui.spacing_mut().button_padding = egui::vec2(9.0, 6.0);
+                ui.spacing_mut().interact_size.y = 34.0;
+                for (style, size) in [
+                    (egui::TextStyle::Small, 13.0),
+                    (egui::TextStyle::Body, 15.0),
+                    (egui::TextStyle::Button, 15.0),
+                ] {
+                    ui.style_mut()
+                        .text_styles
+                        .insert(style, egui::FontId::proportional(size));
+                }
+                settings_navigation(ui, &mut self.settings_page);
+                let body = ui
+                    .available_rect_before_wrap()
+                    .shrink2(egui::vec2(15.0, 7.0));
+                let mut detail = ui.new_child(egui::UiBuilder::new().max_rect(body));
+                detail.shrink_clip_rect(body.expand(1.0));
+                let ui = &mut detail;
+                let pages = settings_pages();
+                let dark = ui.visuals().dark_mode;
+                let style = ui.style_mut();
+                style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+                style.spacing.interact_size.y = 32.0;
+                style.spacing.slider_rail_height = 6.0;
+                style.spacing.combo_width = 170.0;
+
+                style.spacing.scroll.floating = false;
+                style.spacing.scroll.bar_width = 5.0;
+                style.spacing.scroll.bar_inner_margin = 7.0;
+                let visuals = &mut style.visuals;
+                visuals.faint_bg_color = if dark {
+                    Color32::from_rgb(29, 48, 68)
+                } else {
+                    Color32::from_rgb(234, 243, 251)
                 };
+                let input = if dark {
+                    Color32::from_rgb(15, 32, 48)
+                } else {
+                    Color32::WHITE
+                };
+                visuals.widgets.inactive.bg_fill = input;
+                visuals.widgets.inactive.weak_bg_fill = input;
+                visuals.widgets.hovered.weak_bg_fill = if dark {
+                    Color32::from_rgb(39, 78, 105)
+                } else {
+                    Color32::from_rgb(212, 233, 250)
+                };
+                if let Some((_, icon, title, caption)) =
+                    pages.iter().find(|row| row.0 == self.settings_page)
+                {
+                    ui.horizontal(|ui| {
+                        if ui.available_width() > 350.0 {
+                            icons::emblem_sized(ui, *icon, 34.0);
+                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(egui::RichText::new(tr(title)).size(22.0).strong());
+                            ui.label(
+                                egui::RichText::new(tr(caption))
+                                    .size(13.5)
+                                    .color(ui.visuals().selection.stroke.color),
+                            );
+                        });
+                    });
+                    ui.separator();
+                }
+                let page = self.settings_page;
                 egui::ScrollArea::vertical()
-                    .id_salt(key)
-                    .drag_to_scroll(self.settings_page != SettingsPage::Bars)
-                    .show(ui, |ui| match self.settings_page {
-                        SettingsPage::Bars => toolbar_settings(ui, &mut self.cfg.toolbars),
-                        SettingsPage::Panel(pane) => self.pane_content(ctx, ui, pane),
-                        SettingsPage::System => self.system_settings(ctx, ui),
+                    .id_salt(("settings-page", pages.iter().position(|row| row.0 == page)))
+                    .auto_shrink([false, false])
+                    .drag_to_scroll(page != SettingsPage::Bars)
+                    .show(ui, |ui| {
+                        ui.add_space(2.0);
+                        ui.spacing_mut().combo_width =
+                            (ui.available_width() - 30.0).clamp(100.0, 280.0);
+                        if self.output.is_none()
+                            && matches!(
+                                page,
+                                SettingsPage::Panel(Pane::Ocr | Pane::Photo)
+                                    | SettingsPage::Projection
+                            )
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                let start =
+                                    icons::named_button(ui, Icon::Play, "Démarrer la caméra")
+                                        .fill(ui.visuals().selection.bg_fill);
+                                if !self.wanted && ui.add(start).clicked() {
+                                    self.toggle_capture();
+                                }
+                                let file =
+                                    icons::named_button(ui, Icon::Folder, "Ouvrir une image");
+                                if ui.add(file).clicked() {
+                                    self.open_local_image();
+                                }
+                            });
+                        }
+                        match page {
+                            SettingsPage::Bars => toolbar_settings(ui, &mut self.cfg.toolbars),
+                            SettingsPage::Panel(Pane::Image) => {
+                                self.image_controls(ui, true);
+                            }
+                            SettingsPage::Panel(pane) => self.pane_content(ctx, ui, pane),
+                            SettingsPage::System => {
+                                system_card(ui, Icon::Engine, "Traitement", |ui| {
+                                    self.processing_settings(ui)
+                                });
+                                ui.collapsing(tr("Diagnostic"), |ui| {
+                                    self.capture_diagnostics(ctx, ui)
+                                });
+                            }
+                            SettingsPage::Projection => {
+                                control_card(ui, |ui| self.projection_settings(ctx, ui))
+                            }
+                            SettingsPage::Appearance => self.appearance_settings(ctx, ui),
+                        }
                     });
             });
         self.settings_open &= open;
     }
 
-    fn system_settings(&mut self, ctx: &Context, ui: &mut egui::Ui) {
-        system_card(ui, Icon::ImageSettings, "Apparence", |ui| {
+    fn appearance_settings(&mut self, ctx: &Context, ui: &mut egui::Ui) {
+        system_card(ui, Icon::FrozenContrast, "Thème", |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (light, label) in [(false, "Sombre"), (true, "Clair")] {
-                    if appearance_choice(ui, light, self.cfg.light == light, label).clicked()
+                    if appearance_choice(ui, light, self.cfg.light == light, tr(label)).clicked()
                         && self.cfg.light != light
                     {
                         self.cfg.light = light;
@@ -3733,40 +3875,44 @@ impl App {
                 }
             });
         });
-        if ui.available_width() >= 650.0 {
-            ui.columns(2, |columns| {
-                system_card(&mut columns[0], Icon::Gear, "Traitement", |ui| {
-                    ui.set_min_height(184.0);
-                    self.processing_settings(ui)
-                });
-                system_card(&mut columns[1], Icon::Screen, "Projection", |ui| {
-                    ui.set_min_height(184.0);
-                    self.projection_settings(ctx, ui)
-                });
-            });
-        } else {
-            system_card(ui, Icon::Gear, "Traitement", |ui| {
-                self.processing_settings(ui)
-            });
-            system_card(ui, Icon::Screen, "Projection", |ui| {
-                self.projection_settings(ctx, ui)
-            });
-        }
-        system_card(ui, Icon::Document, "Diagnostic", |ui| {
-            ui.collapsing("Acquisition et détails techniques", |ui| {
-                self.capture_diagnostics(ctx, ui)
+        system_card(ui, Icon::TextWord, "Langue de l’interface", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for language in Language::ALL {
+                    if icons::language_button(
+                        ui,
+                        language,
+                        language.name(),
+                        self.cfg.language == language,
+                    )
+                    .clicked()
+                    {
+                        self.cfg.language = language;
+                        activate(language);
+                        ctx.request_repaint();
+                    }
+                }
             });
         });
     }
 
     fn processing_settings(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
+            let segment =
+                ((ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0).max(95.0);
             for (engine, label) in [
                 (Engine::Automatique, "Automatique"),
                 (Engine::Gpu, "GPU"),
                 (Engine::Cpu, "CPU"),
             ] {
-                ui.selectable_value(&mut self.cfg.engine, engine, label);
+                if ui
+                    .add_sized(
+                        [segment, 36.0],
+                        egui::SelectableLabel::new(self.cfg.engine == engine, tr(label)),
+                    )
+                    .clicked()
+                {
+                    self.cfg.engine = engine;
+                }
             }
         });
         ui.horizontal(|ui| {
@@ -3775,29 +3921,29 @@ impl App {
         });
         if let Some(frame) = &self.output {
             ui.label(
-                egui::RichText::new(if frame.gpu {
+                egui::RichText::new(tr(if frame.gpu {
                     "Traitement mixte · tons GPU"
                 } else {
                     "Traitement CPU"
-                })
+                }))
                 .weak(),
             );
         }
     }
 
     fn capture_diagnostics(&mut self, ctx: &Context, ui: &mut egui::Ui) {
-        ui.label(&self.status);
+        ui.label(tr(&self.status));
         if let Some(camera) = self.cameras.get(self.camera) {
             ui.label(&camera.name);
         }
-        ui.collapsing("Modes annoncés par le pilote", |ui| {
+        ui.collapsing(tr("Modes annoncés par le pilote"), |ui| {
             for mode in &self.modes {
                 ui.label(mode.label());
             }
         });
-        ui.collapsing("Inventaire DirectShow",|ui| {
-        if ui.add_enabled(self.capture.is_none() && self.discovery.is_none(),egui::Button::new("Tester les filtres DirectShow"))
-            .on_hover_text("Vérifie les noms, l’instanciation et la présence des interfaces matérielles. Arrêtez le flux avant le test.").clicked() {
+        ui.collapsing(tr("Inventaire DirectShow"),|ui| {
+        if ui.add_enabled(self.capture.is_none() && self.discovery.is_none(),egui::Button::new(tr("Tester les filtres DirectShow")))
+            .on_hover_text(tr("Vérifie les noms, l’instanciation et la présence des interfaces matérielles. Arrêtez le flux avant le test.")).clicked() {
             let (send,receive) = mpsc::channel();
             self.discovery = Some(receive);
             let ctx = ctx.clone();
@@ -3807,7 +3953,7 @@ impl App {
             });
         }
         match &self.directshow {
-            Some(Ok(list)) if list.is_empty() => { ui.label("Aucun filtre de capture DirectShow"); }
+            Some(Ok(list)) if list.is_empty() => { ui.label(tr("Aucun filtre de capture DirectShow")); }
             Some(Ok(list)) => { for item in list { ui.label(item); } }
             Some(Err(error)) => { ui.label(error); }
             None => {}
@@ -3886,13 +4032,14 @@ impl App {
     }
 
     fn projection_settings(&mut self, ctx: &Context, ui: &mut egui::Ui) {
+        control_label(ui, Icon::Screen, "Écran");
         ui.horizontal_wrapped(|ui| {
             if icons::settings_tab(ui, Icon::Rotate, "Actualiser", false).clicked() {
                 self.displays = projection::displays();
             }
             egui::ComboBox::from_id_salt("écrans")
                 .selected_text(self.displays.get(self.cfg.projector).map_or_else(
-                    || "Écran indisponible".into(),
+                    || tr("Écran indisponible").into(),
                     |d| d.label(self.cfg.projector),
                 ))
                 .show_ui(ui, |ui| {
@@ -3906,13 +4053,25 @@ impl App {
                     }
                 });
         });
+        ui.separator();
+        control_label(ui, Icon::Compare, "Affichage");
         ui.horizontal_wrapped(|ui| {
+            let segment =
+                ((ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0).max(95.0);
             for (value, text) in [
                 (Curtain::Image, "Image"),
                 (Curtain::Noir, "Noir"),
                 (Curtain::Blanc, "Blanc"),
             ] {
-                ui.selectable_value(&mut self.curtain, value, text);
+                if ui
+                    .add_sized(
+                        [segment, 36.0],
+                        egui::SelectableLabel::new(self.curtain == value, tr(text)),
+                    )
+                    .clicked()
+                {
+                    self.curtain = value;
+                }
             }
         });
         projection_zoom_slider(ui, &mut self.projection_zoom);
@@ -3962,7 +4121,7 @@ impl App {
                         )
                     });
                     if help
-                        .on_hover_text("Comment activer le débogage USB")
+                        .on_hover_text(tr("Comment activer le débogage USB"))
                         .clicked()
                     {
                         self.android_help = !self.android_help;
@@ -3994,15 +4153,16 @@ impl App {
                 }
             }
             if let Some(status) = &self.phone_status {
-                ui.label(status);
+                ui.label(tr(status));
             }
             if active && self.rates.0 > 0.0 {
                 if let Some(frame) = &self.output {
                     ui.small(format!(
-                        "{} × {} · {:.1} i/s reçues",
+                        "{} × {} · {:.1} {}",
                         frame.original.width(),
                         frame.original.height(),
-                        self.rates.0
+                        self.rates.0,
+                        tr("i/s reçues")
                     ));
                 }
             }
@@ -4043,41 +4203,43 @@ impl App {
             match capability {
                 android::FocusAvailability::Available => {
                     if self.focus_sweep.is_some() {
-                        ui.label("Mise au point sur l’écriture…");
-                        if ui.button("Annuler").clicked() {
+                        ui.label(tr("Mise au point sur l’écriture…"));
+                        if ui.button(tr("Annuler")).clicked() {
                             self.focus_sweep = None;
                         }
                         return;
                     }
                     if tool_row(ui, Icon::Document, "Faire la mise au point sur l’écriture",
                         active && !self.frozen && self.last.is_some() && self.burst.is_none(), false)
-                        .on_hover_text("Placez le texte au centre et gardez la feuille immobile quelques secondes.")
+                        .on_hover_text(tr("Placez le texte au centre et gardez la feuille immobile quelques secondes."))
                         .clicked() {
                         self.focus_sweep = Some(android::FocusSweep::default());
                         return;
                     }
                     ui.checkbox(
                         &mut self.cfg.android_camera.autofocus,
-                        "Mise au point automatique",
+                        tr("Mise au point automatique"),
                     );
                     ui.add_enabled_ui(!self.cfg.android_camera.autofocus, |ui| {
                         percent_slider(ui, &mut self.cfg.android_camera.focus, 0..=100, "Distance");
                         ui.horizontal(|ui| {
-                            ui.small("Loin");
+                            ui.small(tr("Loin"));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.small("Près");
+                                    ui.small(tr("Près"));
                                 },
                             );
                         });
                     });
                 }
                 android::FocusAvailability::Unsupported => {
-                    ui.small("Cet objectif ne propose pas de mise au point manuelle.");
+                    ui.small(tr("Cet objectif ne propose pas de mise au point manuelle."));
                 }
                 android::FocusAvailability::Waiting => {
-                    ui.small("Démarrez le téléphone pour vérifier les réglages de l’objectif.");
+                    ui.small(tr(
+                        "Démarrez le téléphone pour vérifier les réglages de l’objectif.",
+                    ));
                 }
             }
         });
@@ -4166,7 +4328,7 @@ impl App {
                     .selected_text(
                         self.cameras
                             .get(self.camera)
-                            .map_or("Aucune caméra", |c| &c.name),
+                            .map_or(tr("Aucune caméra"), |c| &c.name),
                     )
                     .show_ui(ui, |ui| {
                         for (i, camera) in self.cameras.iter().enumerate() {
@@ -4189,7 +4351,8 @@ impl App {
             });
             if self.wanted {
                 ui.label(
-                    egui::RichText::new("Arrêtez la caméra pour changer de périphérique.").small(),
+                    egui::RichText::new(tr("Arrêtez la caméra pour changer de périphérique."))
+                        .small(),
                 );
             }
         });
@@ -4198,15 +4361,15 @@ impl App {
             self.video_mode_controls(ui);
             if self.modes.is_empty() {
                 ui.label(
-                    egui::RichText::new(
+                    egui::RichText::new(tr(
                         "Les réglages vidéo apparaissent lorsque la caméra est détectée.",
-                    )
+                    ))
                     .small()
                     .weak(),
                 );
             } else if self.wanted {
                 ui.label(
-                    egui::RichText::new(format!("{:.1} i/s reçues", self.rates.0))
+                    egui::RichText::new(format!("{:.1} {}", self.rates.0, tr("i/s reçues")))
                         .small()
                         .weak(),
                 );
@@ -4216,14 +4379,14 @@ impl App {
         control_card(ui, |ui| {
             control_label(ui, Icon::Sliders, "Réglages caméra");
             let mut controls = self.cfg.auto_controls.unwrap_or(true);
-            if ui.checkbox(&mut controls,"Réglages automatiques de la caméra").on_hover_text("À l’ouverture, autoriser le pilote à régler la mise au point, la lumière et les couleurs.").changed(){
+            if ui.checkbox(&mut controls,tr("Réglages automatiques de la caméra")).on_hover_text(tr("À l’ouverture, autoriser le pilote à régler la mise au point, la lumière et les couleurs.")).changed(){
             self.cfg.auto_controls=Some(controls);
             if !self.using_phone {
                 if let Some(capture)=&self.capture {capture.stop();}
             }
         }
-            ui.checkbox(&mut self.cfg.filters.anti_flicker, "Stabiliser la luminosité en direct")
-            .on_hover_text("Atténue les variations globales dans la vue améliorée. La vue originale affiche le signal brut.");
+            ui.checkbox(&mut self.cfg.filters.anti_flicker, tr("Stabiliser la luminosité en direct"))
+            .on_hover_text(tr("Atténue les variations globales dans la vue améliorée. La vue originale affiche le signal brut."));
         });
         ui.add_space(6.0);
         if tool_row(
@@ -4250,19 +4413,27 @@ impl App {
                 resolutions.push(mode.dimensions());
             }
         }
-        control_label(ui, Icon::Resolution, "Résolution");
-        ui.add_enabled_ui(!resolutions.is_empty() && self.discovery.is_none(), |ui| {
-            egui::ComboBox::from_id_salt("resolution")
-                .width(ui.available_width())
-                .selected_text(
-                    resolution.map_or_else(|| "Automatique".into(), |(w, h)| format!("{w} × {h}")),
-                )
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut resolution, None, "Automatique");
-                    for (w, h) in resolutions {
-                        ui.selectable_value(&mut resolution, Some((w, h)), format!("{w} × {h}"));
-                    }
-                });
+        camera_field(ui, Icon::Resolution, "Résolution", |ui| {
+            ui.add_enabled_ui(!resolutions.is_empty() && self.discovery.is_none(), |ui| {
+                egui::ComboBox::from_id_salt("resolution")
+                    .width(ui.available_width())
+                    .selected_text(
+                        resolution.map_or_else(
+                            || tr("Automatique").into(),
+                            |(w, h)| format!("{w} × {h}"),
+                        ),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut resolution, None, tr("Automatique"));
+                        for (w, h) in resolutions {
+                            ui.selectable_value(
+                                &mut resolution,
+                                Some((w, h)),
+                                format!("{w} × {h}"),
+                            );
+                        }
+                    });
+            });
         });
 
         // The native mode list is sorted by size and frequency. Changing size picks the
@@ -4279,7 +4450,6 @@ impl App {
         let old_rate = active.and_then(Mode::rate);
         let mut rate = old_rate;
         ui.add_space(5.0);
-        control_label(ui, Icon::Live, "Fréquence");
         let mut rates = Vec::new();
         for mode in self
             .modes
@@ -4292,15 +4462,17 @@ impl App {
                 }
             }
         }
-        ui.add_enabled_ui(!rates.is_empty() && self.discovery.is_none(), |ui| {
-            egui::ComboBox::from_id_salt("frequency")
-                .width(ui.available_width())
-                .selected_text(rate.map_or_else(|| "Automatique".into(), frequency_label))
-                .show_ui(ui, |ui| {
-                    for item in rates {
-                        ui.selectable_value(&mut rate, Some(item), frequency_label(item));
-                    }
-                });
+        camera_field(ui, Icon::Live, "Fréquence", |ui| {
+            ui.add_enabled_ui(!rates.is_empty() && self.discovery.is_none(), |ui| {
+                egui::ComboBox::from_id_salt("frequency")
+                    .width(ui.available_width())
+                    .selected_text(rate.map_or_else(|| tr("Automatique").into(), frequency_label))
+                    .show_ui(ui, |ui| {
+                        for item in rates {
+                            ui.selectable_value(&mut rate, Some(item), frequency_label(item));
+                        }
+                    });
+            });
         });
         if rate != old_rate {
             if let Some(i) = self
@@ -4312,24 +4484,25 @@ impl App {
             }
         }
         ui.add_space(5.0);
-        control_label(ui, Icon::Screen, "Format vidéo");
         let mut format = next;
         let fixed = next.checked_sub(1).and_then(|i| self.modes.get(i));
-        ui.add_enabled_ui(fixed.is_some(), |ui| {
-            egui::ComboBox::from_id_salt("video-format")
-                .width(ui.available_width())
-                .selected_text(fixed.map_or("Automatique", Mode::format))
-                .show_ui(ui, |ui| {
-                    if let Some(fixed) = fixed {
-                        for (i, mode) in self.modes.iter().enumerate() {
-                            if mode.dimensions() == fixed.dimensions()
-                                && mode.rate() == fixed.rate()
-                            {
-                                ui.selectable_value(&mut format, i + 1, mode.format());
+        camera_field(ui, Icon::Screen, "Format vidéo", |ui| {
+            ui.add_enabled_ui(fixed.is_some(), |ui| {
+                egui::ComboBox::from_id_salt("video-format")
+                    .width(ui.available_width())
+                    .selected_text(fixed.map_or(tr("Automatique"), Mode::format))
+                    .show_ui(ui, |ui| {
+                        if let Some(fixed) = fixed {
+                            for (i, mode) in self.modes.iter().enumerate() {
+                                if mode.dimensions() == fixed.dimensions()
+                                    && mode.rate() == fixed.rate()
+                                {
+                                    ui.selectable_value(&mut format, i + 1, mode.format());
+                                }
                             }
                         }
-                    }
-                });
+                    });
+            });
         });
         if format != self.mode {
             self.mode = format;
@@ -4388,14 +4561,14 @@ impl App {
                     ready && self.frozen,
                     false,
                 )
-                .on_hover_text("Fige l’image, puis sélectionne quelques lignes.")
+                .on_hover_text(tr("Fige l’image, puis sélectionne quelques lignes."))
                 .clicked()
                 {
                     self.start_frozen_region(RegionAction::Handwriting);
                 }
             } else {
                 ui.hyperlink_to(
-                    "Complément OCR manuscrit",
+                    tr("Complément OCR manuscrit"),
                     "https://github.com/jossmair/MandaLens/releases/tag/v0.17.15",
                 );
             }
@@ -4413,7 +4586,7 @@ impl App {
             }
         });
         if !self.ocr_status.is_empty() {
-            ui.label(&self.ocr_status);
+            ui.label(tr(&self.ocr_status));
         }
         if !self.ocr_text.is_empty() {
             ui.add(
@@ -4632,16 +4805,17 @@ impl App {
                 .corner_radius(12);
             if ui
                 .add_enabled(ready, photo)
-                .on_hover_text("Prendre la photo · F8")
+                .on_hover_text(tr("Prendre la photo · F8"))
                 .clicked()
             {
                 self.save_capture(false);
             }
             if tool_row(ui, Icon::Crop, "Capturer une zone", ready, self.selecting)
-                .on_hover_text("Sélectionner une zone · F4")
+                .on_hover_text(tr("Sélectionner une zone · F4"))
                 .clicked()
             {
                 if !self.selecting {
+                    self.settings_open = false;
                     self.start_selection();
                 }
                 self.pane = None;
@@ -4824,7 +4998,7 @@ impl App {
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(self.history_index > 0, egui::Button::new("‹"))
-                    .on_hover_text("Capture précédente")
+                    .on_hover_text(tr("Capture précédente"))
                     .clicked()
                 {
                     self.history_index -= 1;
@@ -4832,7 +5006,7 @@ impl App {
                 ui.label(format!("{} / {count}", self.history_index + 1));
                 if ui
                     .add_enabled(self.history_index + 1 < count, egui::Button::new("›"))
-                    .on_hover_text("Capture suivante")
+                    .on_hover_text(tr("Capture suivante"))
                     .clicked()
                 {
                     self.history_index += 1;
@@ -4902,14 +5076,14 @@ impl App {
                         icons::wordmark(ui, width);
                         ui.add_space(15.0);
                         if self.wanted {
-                            ui.label("En attente de la première trame");
+                            ui.label(tr("En attente de la première trame"));
                         } else {
                             let blocker = self.capture_start_blocker();
                             if welcome_camera_button(ui, blocker.is_none()).clicked() {
                                 self.toggle_capture();
                             }
                             if let Some(status) = blocker {
-                                ui.label(egui::RichText::new(status).small().weak());
+                                ui.label(egui::RichText::new(tr(status)).small().weak());
                             }
                         }
                     });
@@ -5235,6 +5409,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        activate(self.cfg.language);
         if let Some(result) = &self.ocr_result {
             match result.try_recv() {
                 Ok(result) => {
@@ -5286,7 +5461,9 @@ impl eframe::App for App {
         }
         let mut old = self.cfg.filters.clone();
         let old_engine = self.cfg.engine;
-        if !self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if self.settings_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.settings_open = false;
+        } else if !self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.pane = None;
             self.settings_open = false;
             self.frozen_edits.editor = None;
@@ -5624,7 +5801,7 @@ fn tools_column(ctx: &Context, contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn usb_setup_guide(ui: &mut egui::Ui) {
-    ui.label(egui::RichText::new("Débogage USB").size(16.0).strong());
+    ui.label(egui::RichText::new(tr("Débogage USB")).size(16.0).strong());
     ui.add_space(4.0);
     for (icon, title, description) in [
         (
@@ -5652,15 +5829,15 @@ fn usb_setup_guide(ui: &mut egui::Ui) {
                 ui.horizontal_top(|ui| {
                     icons::emblem_sized(ui, icon, 27.0);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(title).size(13.5).strong());
-                        ui.label(egui::RichText::new(description).size(12.0));
+                        ui.label(egui::RichText::new(tr(title)).size(13.5).strong());
+                        ui.label(egui::RichText::new(tr(description)).size(13.0));
                     });
                 });
             });
         ui.add_space(4.0);
     }
     ui.hyperlink_to(
-        "Où trouver le numéro de version selon la marque ?",
+        tr("Où trouver le numéro de version selon la marque ?"),
         "https://developer.android.com/studio/debug/dev-options?hl=fr",
     );
 }
@@ -5709,7 +5886,7 @@ fn rotation_dial(ui: &mut egui::Ui, angle: &mut u16) {
             ui.visuals().strong_text_color(),
         );
         response
-            .on_hover_text("Glissez autour du cercle · 1° par pas")
+            .on_hover_text(tr("Glissez autour du cercle · 1° par pas"))
             .on_hover_cursor(egui::CursorIcon::Grab);
 
         let button_size = (egui::Vec2::splat(32.0) + 2.0 * ui.spacing().button_padding)
@@ -5770,7 +5947,7 @@ fn zoom_control(ui: &mut egui::Ui, zoom: &mut f32, enabled: bool) -> egui::Respo
                         .trailing_fill(true);
                     ui.add_enabled(enabled, slider)
                         .labelled_by(label.id)
-                        .on_hover_text("Zoom de l’image · 1× à 5×")
+                        .on_hover_text(tr("Zoom de l’image · 1× à 5×"))
                 },
             )
             .inner;
@@ -5778,6 +5955,106 @@ fn zoom_control(ui: &mut egui::Ui, zoom: &mut f32, enabled: bool) -> egui::Respo
         response
     })
     .inner
+}
+
+fn settings_pages() -> [(SettingsPage, Icon, &'static str, &'static str); 10] {
+    use SettingsPage::*;
+    [
+        (
+            Panel(Pane::Source),
+            Icon::Live,
+            "Caméra",
+            "Résolution et fréquence",
+        ),
+        (
+            Panel(Pane::Android),
+            Icon::Phone,
+            "Téléphone",
+            "Connexion USB et mise au point",
+        ),
+        (
+            Panel(Pane::Photo),
+            Icon::Camera,
+            "Photo",
+            "Format et dossier",
+        ),
+        (
+            Panel(Pane::Advanced),
+            Icon::Ai,
+            "Améliorer l’image",
+            "Direct, cahier ou image figée",
+        ),
+        (
+            Panel(Pane::Image),
+            Icon::Sliders,
+            "Ajuster l’image",
+            "Lumière, contraste et netteté",
+        ),
+        (
+            Panel(Pane::Ocr),
+            Icon::TextWord,
+            "Lire et copier",
+            "Texte et écriture manuscrite",
+        ),
+        (Projection, Icon::Screen, "Projection", "Écran et zoom"),
+        (
+            Bars,
+            Icon::Pen,
+            "Barres d’outils",
+            "Afficher et déplacer les boutons",
+        ),
+        (
+            Appearance,
+            Icon::FrozenContrast,
+            "Apparence",
+            "Thème et langue",
+        ),
+        (System, Icon::Gear, "Système", "Traitement et diagnostic"),
+    ]
+}
+
+fn settings_navigation(ui: &mut egui::Ui, page: &mut SettingsPage) {
+    let compact = ui.available_width() < 560.0;
+    let width = if compact { 62.0 } else { 212.0 };
+    let fill = if ui.visuals().dark_mode {
+        Color32::from_rgb(12, 24, 37)
+    } else {
+        Color32::from_rgb(232, 241, 249)
+    };
+    egui::SidePanel::left("settings-menu")
+        .resizable(false)
+        .show_separator_line(false)
+        .exact_width(width)
+        .frame(
+            egui::Frame::new()
+                .fill(fill)
+                .corner_radius(14)
+                .inner_margin(8),
+        )
+        .show_inside(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            egui::ScrollArea::vertical()
+                .id_salt("settings-links")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (destination, icon, title, _) in settings_pages() {
+                        if matches!(
+                            destination,
+                            SettingsPage::Panel(Pane::Advanced) | SettingsPage::Bars
+                        ) {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                        }
+                        if icons::settings_entry(ui, icon, tr(title), *page == destination, compact)
+                            .clicked()
+                        {
+                            *page = destination;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+        });
 }
 
 fn control_card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
@@ -5801,7 +6078,7 @@ fn system_card(ui: &mut egui::Ui, icon: Icon, title: &str, contents: impl FnOnce
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 icons::emblem_sized(ui, icon, 27.0);
-                ui.label(egui::RichText::new(title).size(16.0).strong());
+                ui.label(egui::RichText::new(tr(title)).size(16.0).strong());
             });
             ui.add_space(6.0);
             contents(ui);
@@ -5814,7 +6091,13 @@ fn appearance_choice(
     selected: bool,
     title: &str,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(132.0, 71.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(
+            ((ui.max_rect().width() - 10.0) * 0.5).clamp(132.0, 320.0),
+            71.0,
+        ),
+        egui::Sense::click(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, title)
     });
@@ -5836,7 +6119,10 @@ fn appearance_choice(
         border,
         egui::StrokeKind::Inside,
     );
-    let preview = Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(116.0, 39.0));
+    let preview = Rect::from_min_size(
+        rect.min + egui::vec2(8.0, 8.0),
+        egui::vec2(rect.width() - 16.0, 39.0),
+    );
     let (base, surface, hardware) = if light {
         (
             Color32::from_rgb(238, 245, 251),
@@ -5856,7 +6142,10 @@ fn appearance_choice(
         3,
         hardware,
     );
-    let screen = Rect::from_min_size(preview.min + egui::vec2(24.0, 7.0), egui::vec2(84.0, 25.0));
+    let screen = Rect::from_min_size(
+        preview.min + egui::vec2(24.0, 7.0),
+        egui::vec2(preview.width() - 32.0, 25.0),
+    );
     paint.rect(
         screen,
         4,
@@ -5889,45 +6178,35 @@ fn appearance_choice(
 fn control_label(ui: &mut egui::Ui, icon: Icon, label: &str) {
     ui.horizontal(|ui| {
         icons::emblem_sized(ui, icon, 24.0);
-        ui.label(egui::RichText::new(label).strong());
+        ui.label(egui::RichText::new(tr(label)).strong());
     });
 }
 
 fn connection_badge(ui: &mut egui::Ui, status: &str, resolution: &str, dot: Color32) {
     let painter = ui.painter();
     let status = painter.layout_no_wrap(
-        status.to_owned(),
-        egui::FontId::proportional(12.5),
+        tr(status).to_owned(),
+        egui::FontId::proportional(13.5),
         ui.visuals().strong_text_color(),
     );
-    let dimensions = painter.layout_no_wrap(
-        resolution.to_owned(),
-        egui::FontId::monospace(11.0),
-        ui.visuals().weak_text_color(),
-    );
-    let width = 36.0 + status.size().x + dimensions.size().x;
+    let width = 32.0 + status.size().x;
     if width > ui.available_width() {
         return;
     }
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 25.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 25.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 12, ui.visuals().panel_fill.gamma_multiply(0.76));
     let center = egui::pos2(rect.left() + 12.0, rect.center().y);
     painter.circle_filled(center, 5.1, dot.gamma_multiply(0.22));
     painter.circle_filled(center, 2.8, dot);
     let label = rect.left() + 23.0;
-    let numeric = label + status.size().x + 6.0;
     let mid = rect.center().y;
     painter.galley(
         egui::pos2(label, mid - status.size().y * 0.5),
         status,
         ui.visuals().text_color(),
     );
-    painter.galley(
-        egui::pos2(numeric, mid - dimensions.size().y * 0.5),
-        dimensions,
-        ui.visuals().weak_text_color(),
-    );
+    response.on_hover_text(resolution);
 }
 
 fn tool_row(
@@ -5941,6 +6220,98 @@ fn tool_row(
         .selected(selected)
         .min_size(egui::vec2(ui.available_width(), 37.0));
     ui.add_enabled(enabled, button)
+}
+
+fn camera_field(ui: &mut egui::Ui, icon: Icon, label: &str, field: impl FnOnce(&mut egui::Ui)) {
+    if ui.available_width() < 430.0 {
+        control_label(ui, icon, label);
+        field(ui);
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(178.0, 32.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                icons::emblem_sized(ui, icon, 22.0);
+                ui.strong(tr(label));
+            },
+        );
+        ui.vertical(field);
+    });
+}
+
+fn adjustment(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default: f32,
+) {
+    ui.push_id(label, |ui| {
+        let compact = ui.available_width() < 430.0;
+        if compact {
+            ui.strong(tr(label));
+        }
+        ui.horizontal(|ui| {
+            if !compact {
+                ui.add_sized(
+                    [172.0, 32.0],
+                    egui::Label::new(egui::RichText::new(tr(label)).strong())
+                        .wrap()
+                        .halign(egui::Align::Min),
+                );
+            }
+            ui.spacing_mut().slider_width = (ui.available_width() - 132.0).max(46.0);
+            let mut percent = (*value * 100.0).round();
+            let bounds = (*range.start() * 100.0).round()..=(*range.end() * 100.0).round();
+            let initial = percent.clamp(*bounds.start(), *bounds.end());
+            percent = initial;
+            let accent = ui.visuals().selection.stroke.color;
+            let changed = ui
+                .scope(|ui| {
+                    ui.visuals_mut().selection.bg_fill = accent;
+                    ui.visuals_mut().widgets.inactive.bg_fill = if ui.visuals().dark_mode {
+                        Color32::from_rgb(90, 118, 144)
+                    } else {
+                        Color32::from_rgb(136, 163, 187)
+                    };
+                    ui.add(
+                        egui::Slider::new(&mut percent, bounds.clone())
+                            .show_value(false)
+                            .trailing_fill(true)
+                            .step_by(1.0),
+                    )
+                    .changed()
+                })
+                .inner;
+            let edited = ui
+                .add_sized(
+                    [70.0, 32.0],
+                    egui::DragValue::new(&mut percent)
+                        .range(bounds)
+                        .speed(1.0)
+                        .fixed_decimals(0)
+                        .suffix(" %"),
+                )
+                .changed();
+            if (changed || edited) && percent != initial {
+                *value = percent / 100.0;
+            }
+            if icons::button_sized(
+                ui,
+                Icon::FrozenReset,
+                tr("Réinitialiser"),
+                *value != default,
+                false,
+                32.0,
+            )
+            .clicked()
+            {
+                *value = default;
+            }
+        });
+    });
 }
 
 fn percent_slider<N: egui::emath::Numeric>(
@@ -5959,12 +6330,12 @@ fn percent_slider<N: egui::emath::Numeric>(
             egui::vec2(ui.available_width(), 20.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                let title = ui.label(label);
+                let title = ui.label(tr(label));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(format!("{percent:.0} %"))
                             .monospace()
-                            .color(icons::ACCENT),
+                            .color(ui.visuals().selection.stroke.color),
                     );
                 });
                 title
@@ -5987,13 +6358,13 @@ fn percent_slider<N: egui::emath::Numeric>(
 }
 
 fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, label: &str) {
-    ui.add(egui::Slider::new(value, range).text(label));
+    ui.add(egui::Slider::new(value, range).text(tr(label)));
 }
 
 fn projection_zoom_slider(ui: &mut egui::Ui, zoom: &mut f32) {
     ui.horizontal(|ui| {
-        let label = ui.label("Zoom");
-        let width = (ui.available_width() - 58.0).clamp(68.0, 165.0);
+        let label = ui.label(tr("Zoom"));
+        let width = (ui.available_width() - 58.0).clamp(68.0, 430.0);
         ui.scope(|ui| {
             let style = ui.style_mut();
             style.spacing.slider_width = width;
@@ -6031,10 +6402,10 @@ fn choices<'a, T: Copy + PartialEq, I: IntoIterator<Item = (T, &'a str)>>(
         .find(|(v, _)| v == value)
         .map_or("Choisir", |(_, text)| text);
     egui::ComboBox::from_id_salt(id)
-        .selected_text(label)
+        .selected_text(tr(label))
         .show_ui(ui, |ui| {
             for (option, label) in options {
-                ui.selectable_value(value, option, label);
+                ui.selectable_value(value, option, tr(label));
             }
         });
 }
@@ -6235,7 +6606,7 @@ fn backdrop(ctx: &Context, has_image: bool) {
             Color32::from_white_alpha(match (light, has_image) {
                 (true, false) => 255,
                 (true, true) => 108,
-                (false, true) => 46,
+                (false, true) => 32,
                 (false, false) => 156,
             }),
         );
@@ -6292,7 +6663,7 @@ fn stage_color(ctx: &Context) -> Color32 {
 
 fn primary(label: &str) -> egui::Button<'static> {
     egui::Button::new(
-        egui::RichText::new(label.to_owned())
+        egui::RichText::new(tr(label).to_owned())
             .color(Color32::from_rgb(5, 24, 43))
             .strong(),
     )
@@ -6401,9 +6772,9 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
     let catalogue = toolbar_catalogue();
     let mut reset = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label("Glisse les icônes pour organiser tes barres.");
+        ui.label(tr("Glisse les icônes pour organiser tes barres."));
         reset = icons::settings_tab(ui, Icon::FrozenReset, "Disposition d’origine", false)
-            .on_hover_text("Rétablir les quatre barres par défaut")
+            .on_hover_text(tr("Rétablir les quatre barres par défaut"))
             .clicked();
     });
 
@@ -6452,19 +6823,21 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                 .fill(background)
                 .stroke(border)
                 .corner_radius(13)
-                .inner_margin(egui::Margin::symmetric(12, 8))
+                .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().interact_size.y = 24.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     ui.horizontal(|ui| {
                         icons::emblem_sized(ui, icon, 23.0);
-                        ui.label(egui::RichText::new(bar.label()).strong().size(15.0));
+                        ui.label(egui::RichText::new(tr(bar.label())).strong().size(15.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new(format!("{count}/{}", slots.len()))
                                     .small()
                                     .color(accent),
                             )
-                            .on_hover_text("Boutons visibles dans cette barre");
+                            .on_hover_text(tr("Boutons visibles dans cette barre"));
                         });
                     });
                     ui.add_space(2.0);
@@ -6479,7 +6852,7 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                     );
                     let mut preview_rect = None;
                     let rail = ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(9.0, 6.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                         for position in 0..=slots.len() {
                             if let Some((button, visible)) =
                                 held_button.filter(|_| preview_index == Some(position))
@@ -6492,16 +6865,16 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                             let Some(&(index, button)) = slots.get(position) else {
                                 break;
                             };
-                            ui.push_id(button.id, |ui| {
+                            {
                                 let response =
                                     toolbar_tile(ui, *button, &mut placements[index].visible);
                                 positions.push((button.id, response.rect));
                                 response.context_menu(|ui| {
-                                    ui.strong(button.label);
+                                    ui.strong(tr(button.label));
                                     if ui
                                         .add_enabled(
                                             position > 0,
-                                            egui::Button::new("Déplacer avant"),
+                                            egui::Button::new(tr("Déplacer avant")),
                                         )
                                         .clicked()
                                     {
@@ -6512,7 +6885,7 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                                     if ui
                                         .add_enabled(
                                             position + 1 < slots.len(),
-                                            egui::Button::new("Déplacer après"),
+                                            egui::Button::new(tr("Déplacer après")),
                                         )
                                         .clicked()
                                     {
@@ -6535,7 +6908,7 @@ fn toolbar_settings(ui: &mut egui::Ui, placements: &mut Vec<toolbars::Placement>
                                         }
                                     });
                                 });
-                            });
+                            }
                         }
                         if positions.is_empty() && preview_rect.is_none() {
                             ui.add_sized(
@@ -6752,7 +7125,8 @@ fn paint_toolbar_tile(
 }
 
 fn toolbar_tile(ui: &mut egui::Ui, button: ToolbarButton, visible: &mut bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(TOOLBAR_TILE_SIZE, egui::Sense::click_and_drag());
+    let (_, rect) = ui.allocate_space(TOOLBAR_TILE_SIZE);
+    let response = ui.interact(rect, ui.id().with(button.id), egui::Sense::click_and_drag());
     response.dnd_set_drag_payload(ToolbarDrag {
         id: button.id,
         visible: *visible,
@@ -6763,7 +7137,7 @@ fn toolbar_tile(ui: &mut egui::Ui, button: ToolbarButton, visible: &mut bool) ->
     let eye_center = rect.right_bottom() - egui::vec2(10.0, 10.0);
     let eye = Rect::from_center_size(eye_center, egui::Vec2::splat(19.0));
     {
-        let toggle = ui.interact(eye, ui.id().with("visibilite"), egui::Sense::click());
+        let toggle = ui.interact(eye, response.id.with("visibilite"), egui::Sense::click());
         toggle.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *visible, button.label)
         });
@@ -6807,11 +7181,11 @@ fn toolbar_tile(ui: &mut egui::Ui, button: ToolbarButton, visible: &mut bool) ->
         }
         toggle
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("{hint} · {}", button.label));
+            .on_hover_text(format!("{} · {}", tr(hint), tr(button.label)));
     }
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(button.label)
+        .on_hover_text(tr(button.label))
 }
 
 fn theme(ctx: &Context, light: bool) {
@@ -6830,10 +7204,10 @@ fn theme(ctx: &Context, light: bool) {
         (
             egui::Theme::Dark,
             egui::Visuals::dark(),
-            [8, 16, 29],
-            [14, 28, 46],
+            [19, 32, 46],
+            [31, 47, 64],
             [20, 43, 67],
-            [31, 60, 86],
+            [65, 92, 113],
             [224, 243, 252],
             [82, 204, 255],
         )
@@ -6888,6 +7262,68 @@ fn theme(ctx: &Context, light: bool) {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn adjustment_rows_fit_and_keep_unedited_values() {
+        for width in [285.0, 590.0] {
+            let ctx = Context::default();
+            let mut value = 0.173;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 420.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        adjustment(ui, "Réduction des ombres", &mut value, 0.0..=1.0, 0.0);
+                        assert!(ui.min_rect().right() <= width);
+                    });
+                },
+            );
+            assert_eq!(value, 0.173);
+        }
+    }
+
+    #[test]
+    fn settings_menu_leaves_room_for_the_selected_page() {
+        for language in Language::ALL {
+            activate(language);
+            for (width, light) in [(380.0, true), (840.0, false)] {
+                let ctx = Context::default();
+                theme(&ctx, light);
+                let mut page = SettingsPage::Appearance;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            egui::vec2(width, 800.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            settings_navigation(ui, &mut page);
+                            assert!(ui.available_width() > width * 0.62);
+                        });
+                    },
+                );
+                let labels = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(labels.len(), if width < 560.0 { 0 } else { 10 });
+                for label in labels {
+                    assert!(label.pos.x + label.galley.size().x < 225.0);
+                }
+            }
+        }
+        activate(Language::Fr);
+    }
 
     #[test]
     fn frozen_palette_migration_compacts_the_old_default_and_retains_custom_order() {
@@ -6949,7 +7385,7 @@ mod layout_tests {
             modifiers: egui::Modifiers::NONE,
         };
         let source = tiles[1].center();
-        let target = tiles[7].center() - egui::vec2(15.0, 0.0);
+        let target = tiles[6].center() - egui::vec2(15.0, 0.0);
         frame(vec![egui::Event::PointerMoved(source), press(source, true)]);
         let preview = frame(vec![egui::Event::PointerMoved(target)]);
         assert_eq!(
@@ -6960,7 +7396,7 @@ mod layout_tests {
         let preview = frame(vec![]);
         let fill = ctx.style().visuals.selection.bg_fill;
         assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Rect(rect) if rect.rect == tiles[7] && rect.fill == fill
+            egui::Shape::Rect(rect) if rect.rect == tiles[6] && rect.fill == fill
         )));
         let image_texture = |shape: &egui::epaint::ClippedShape| match &shape.shape {
             egui::Shape::Rect(rect) => rect
@@ -6984,16 +7420,16 @@ mod layout_tests {
             .filter_map(|(rect, id)| (id == phone_texture).then_some(rect))
             .collect::<Vec<_>>();
         assert_eq!(phone_preview.len(), 1);
-        assert!(tiles[7].contains_rect(phone_preview[0]));
+        assert!(tiles[6].contains_rect(phone_preview[0]));
         frame(vec![press(target, false)]);
         frame(vec![]);
-        let source = tiles[7].center();
-        let target = tiles[6].center() - egui::vec2(15.0, 0.0);
+        let source = tiles[6].center();
+        let target = tiles[5].center() - egui::vec2(15.0, 0.0);
         frame(vec![egui::Event::PointerMoved(source), press(source, true)]);
         frame(vec![egui::Event::PointerMoved(target)]);
         frame(vec![press(target, false)]);
         frame(vec![]);
-        let eye = tiles[6].right_bottom() - egui::vec2(10.0, 10.0);
+        let eye = tiles[5].right_bottom() - egui::vec2(10.0, 10.0);
         frame(vec![egui::Event::PointerMoved(eye), press(eye, true)]);
         frame(vec![press(eye, false)]);
         let left = placements
@@ -7002,7 +7438,7 @@ mod layout_tests {
             .collect::<Vec<_>>();
         assert_eq!(left[0].id, "phone");
         assert!(!left[0].visible);
-        assert_eq!(left[1].id, "source");
+        assert_eq!(left[1].id, "freeze");
     }
 
     #[test]

@@ -1,3 +1,9 @@
+## 0.17.16 — 26 décembre 2026
+
+- Interface et commandes actualisées.
+- Cinq langues avec préférence locale.
+- Version stable Windows.
+
 # Journal des modifications
 
 ## 0.17.15

@@ -1,6 +1,7 @@
 <p align="center"><img src="assets/mandalens-marque-sombre.png" width="96" alt="Emblème MandaLens"></p>
 
 <h1 align="center">MandaLens</h1>
+<p align="center"><strong>Version stable 0.17.16</strong> · Interface en français, anglais, espagnol, italien et allemand · Hors ligne</p>
 
 <p align="center"><strong>Le visualiseur de documents pour la classe</strong><br>
 Projetez une copie, annotez-la en direct et capturez le résultat depuis une webcam ou un téléphone Android.</p>
