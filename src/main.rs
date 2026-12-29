@@ -23,6 +23,7 @@ mod sr_gpu;
 mod tiles;
 mod toolbars;
 mod ultra;
+mod updates;
 mod window;
 
 use std::path::PathBuf;

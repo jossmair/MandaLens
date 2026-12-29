@@ -1,5 +1,11 @@
 ## 0.17.16 — 26 décembre 2026
 
+## 0.17.17 — 29 décembre 2026
+
+- Mise à jour intégrée à la version portable, téléchargement vérifié SHA-256 et installation explicite avec sauvegarde.
+- Recherche de mises à jour facultative au démarrage, interface en cinq langues.
+- Version Microsoft Store : mises à jour gérées uniquement par le Store.
+
 - Interface et commandes actualisées.
 - Cinq langues avec préférence locale.
 - Version stable Windows.

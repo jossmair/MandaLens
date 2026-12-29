@@ -1,0 +1,104 @@
+name: Release MandaLens 0.17.17
+on:
+  push:
+    branches: [release/mandalens-v0.17.17]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+          rustup component add rustfmt clippy
+      - name: Restore and verify existing public runtime resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force release-out | Out-Null
+          curl.exe -fL --retry 3 'https://github.com/jossmair/MandaLens/releases/download/v0.17.15/MandaLens-Windows-x64.zip' -o base.zip
+          if ($LASTEXITCODE -or (Get-FileHash base.zip -Algorithm SHA256).Hash -ne 'A975B499F1461D0E4C606E8E475EDE05FF3FC90389EA57D826F0211C6BE2D0B6') { throw 'Unexpected resource archive' }
+          Expand-Archive base.zip -DestinationPath base
+          $runtime = Get-Content scripts/release-runtime-01716.json -Raw | ConvertFrom-Json -AsHashtable
+          foreach ($entry in $runtime.GetEnumerator()) {
+            if (!(Test-Path -LiteralPath ('base/' + $entry.Key)) -or (Get-FileHash -LiteralPath ('base/' + $entry.Key) -Algorithm SHA256).Hash -ne $entry.Value) { throw ('Runtime differs from latest local distribution: ' + $entry.Key) }
+          }
+          foreach ($dir in @('neural','ocr')) { Copy-Item -Path ("base/MandaLens/$dir/*") -Destination "assets/$dir" -Recurse -Force }
+          Copy-Item base/MandaLens/DirectML.dll assets/neural/runtime/DirectML.dll -Force
+          curl.exe -fL --retry 3 'https://github.com/jossmair/MandaLens/releases/download/v0.17.15/MandaLens-Extension-OCR-manuscrit.zip' -o handwriting.zip
+          if ($LASTEXITCODE -or (Get-FileHash handwriting.zip -Algorithm SHA256).Hash -ne '274D303C519B4CBFA7843CFB857CF9485C97DB845336DAC05D445D948305A07E') { throw 'Unexpected handwriting extension' }
+          Expand-Archive handwriting.zip -DestinationPath handwriting
+          Copy-Item handwriting/MandaLens/ocr/* assets/ocr -Force
+      - name: Validate source and build
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE) { throw 'Formatting failed' }
+          cargo test --locked
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Build failed' }
+      - name: Package portable and Store editions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item target/x86_64-pc-windows-msvc/release/mandalens.exe base/MandaLens/MandaLens.exe -Force
+          Copy-Item README.md,CHANGELOG.md,LICENSE base/MandaLens -Force
+          Copy-Item assets/mandalens-logo-sombre.png base/MandaLens/Logo-MandaLens.png -Force
+          $index = 'base/MandaLens/licenses/DEPENDANCES.txt'
+          if (Test-Path $index) { (Get-Content $index -Raw).Replace('MandaLens 0.17.15','MandaLens 0.17.17') | Set-Content -Encoding utf8 $index }
+          if (Test-Path base/MandaLens/config) { throw 'Unexpected config in portable' }
+          Compress-Archive -Path base/MandaLens -DestinationPath release-out/MandaLens-Windows-x64.zip
+          Copy-Item handwriting.zip release-out/MandaLens-Extension-OCR-manuscrit.zip
+          New-Item -ItemType Directory -Force store/Assets | Out-Null
+          Copy-Item -Path base/MandaLens/* -Destination store -Recurse -Force
+          Copy-Item handwriting/MandaLens/ocr/* store/ocr -Force
+          Add-Type -AssemblyName System.Drawing
+          $im = [Drawing.Image]::FromFile((Resolve-Path assets/mandalens-marque-sombre.png))
+          foreach ($pair in @(@('StoreLogo.png',50),@('Square44x44Logo.png',44),@('Square150x150Logo.png',150))) {
+            $b = [Drawing.Bitmap]::new([int]$pair[1],[int]$pair[1])
+            $g = [Drawing.Graphics]::FromImage($b)
+            $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $g.Clear([Drawing.Color]::Transparent)
+            $g.DrawImage($im,0,0,$b.Width,$b.Height)
+            $g.Dispose(); $b.Save((Join-Path (Resolve-Path store/Assets) $pair[0]),[Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
+          }
+          $im.Dispose()
+          Copy-Item scripts/AppxManifest-release.xml store/AppxManifest.xml -Force
+          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/makeappx.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$makeappx) { throw 'MakeAppx not found' }
+          & $makeappx.FullName pack /d store /p release-out/MandaLens-0.17.17.0-x64-store.msix /o
+          if ($LASTEXITCODE) { throw 'MakeAppx failed' }
+          & $makeappx.FullName unpack /p release-out/MandaLens-0.17.17.0-x64-store.msix /d verify-store /o
+          if ($LASTEXITCODE) { throw 'Unpack verification failed' }
+          if ((Get-FileHash verify-store/MandaLens.exe).Hash -ne (Get-FileHash base/MandaLens/MandaLens.exe).Hash) { throw 'Package binary mismatch' }
+          $proc=Start-Process -FilePath (Resolve-Path base/MandaLens/MandaLens.exe) -ArgumentList '--version' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput version.txt
+          if ($proc.ExitCode -ne 0 -or (Get-Content version.txt -Raw) -notmatch '0\.17\.16') { throw 'Version verification failed' }
+          Get-ChildItem release-out -File -Filter *.zip | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(),$_.Name } | Set-Content -Encoding utf8NoBOM release-out/SHA256SUMS.txt
+          (Get-FileHash release-out/MandaLens-0.17.17.0-x64-store.msix -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding utf8NoBOM release-out/MSIX-SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mandalens-01717-distribution
+          path: release-out/*
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mandalens-01717-distribution
+          path: out
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create v0.17.17 out/MandaLens-Windows-x64.zip out/MandaLens-Extension-OCR-manuscrit.zip out/SHA256SUMS.txt --target "${GITHUB_SHA}" --title "MandaLens 0.17.17 — Version stable" --notes "Mises a jour integrees a la version portable : recherche facultative au demarrage, telechargement, verification SHA-256 et installation explicite avec sauvegarde. Edition Microsoft Store mise a jour uniquement par le Store. Interface en cinq langues."

@@ -10,6 +10,7 @@ use std::{
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
+    pub auto_updates: bool,
     pub language: crate::language::Language,
     pub comparison: crate::app::Comparison,
     pub export: crate::app::Export,

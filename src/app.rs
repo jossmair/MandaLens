@@ -61,6 +61,7 @@ enum Pane {
 
 #[derive(Clone, Copy, PartialEq)]
 enum SettingsPage {
+    Updates,
     Bars,
     Panel(Pane),
     System,
@@ -585,6 +586,7 @@ pub struct App {
     split: f32,
     fullscreen: bool,
     diagnostic: bool,
+    updates: crate::updates::Updates,
     settings_open: bool,
     settings_page: SettingsPage,
     status: String,
@@ -1128,6 +1130,7 @@ impl App {
             split: 0.5,
             fullscreen: opts.fullscreen,
             diagnostic: opts.diagnostic,
+            updates: Default::default(),
             settings_open: false,
             settings_page: SettingsPage::Panel(Pane::Source),
             status: "Recherche des périphériques…".into(),
@@ -1954,6 +1957,13 @@ impl App {
         let collapsed = self.cfg.toolbar_collapsed;
         let open = ctx.animate_bool_with_time(egui::Id::new("barre-repliable"), !collapsed, 0.18);
         let controls = header_bar(ctx, collapsed, open, |ui| self.header_controls(ctx, ui));
+        if self.updates.tick(ctx, self.cfg.auto_updates) {
+            ctx.layer_painter(controls.settings.layer_id).circle_filled(
+                controls.settings.rect.right_top() + egui::vec2(-3., 3.),
+                4.,
+                icons::ACCENT,
+            );
+        }
         if controls.settings.clicked() {
             self.settings_open = !self.settings_open;
         }
@@ -3853,6 +3863,9 @@ impl App {
                             }
                             SettingsPage::Projection => {
                                 control_card(ui, |ui| self.projection_settings(ctx, ui))
+                            }
+                            SettingsPage::Updates => {
+                                self.updates.show(ui, &mut self.cfg.auto_updates)
                             }
                             SettingsPage::Appearance => self.appearance_settings(ctx, ui),
                         }
@@ -5957,7 +5970,7 @@ fn zoom_control(ui: &mut egui::Ui, zoom: &mut f32, enabled: bool) -> egui::Respo
     .inner
 }
 
-fn settings_pages() -> [(SettingsPage, Icon, &'static str, &'static str); 10] {
+fn settings_pages() -> [(SettingsPage, Icon, &'static str, &'static str); 11] {
     use SettingsPage::*;
     [
         (
@@ -6010,6 +6023,16 @@ fn settings_pages() -> [(SettingsPage, Icon, &'static str, &'static str); 10] {
             "Thème et langue",
         ),
         (System, Icon::Gear, "Système", "Traitement et diagnostic"),
+        (
+            Updates,
+            Icon::Rotate,
+            "Mises à jour",
+            if crate::updates::store_edition() {
+                "Microsoft Store"
+            } else {
+                "Version portable"
+            },
+        ),
     ]
 }
 
@@ -6068,7 +6091,12 @@ fn control_card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-fn system_card(ui: &mut egui::Ui, icon: Icon, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn system_card(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
         .stroke(ui.visuals().window_stroke)
@@ -7316,7 +7344,7 @@ mod layout_tests {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                assert_eq!(labels.len(), if width < 560.0 { 0 } else { 10 });
+                assert_eq!(labels.len(), if width < 560.0 { 0 } else { 11 });
                 for label in labels {
                     assert!(label.pos.x + label.galley.size().x < 225.0);
                 }

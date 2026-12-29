@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/mandalens-marque-sombre.png" width="96" alt="Emblème MandaLens"></p>
 
 <h1 align="center">MandaLens</h1>
-<p align="center"><strong>Version stable 0.17.16</strong> · Interface en français, anglais, espagnol, italien et allemand · Hors ligne</p>
+<p align="center"><strong>Version stable 0.17.17</strong> · Interface en français, anglais, espagnol, italien et allemand · Hors ligne</p>
 
 <p align="center"><strong>Le visualiseur de documents pour la classe</strong><br>
 Projetez une copie, annotez-la en direct et capturez le résultat depuis une webcam ou un téléphone Android.</p>
@@ -82,3 +82,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 Les poids ONNX et les DLL d’inférence du portable sont distribués dans le ZIP de la version. Pour reconstruire l’archive, recopie `MandaLens/neural/` dans `assets/neural/`, `MandaLens/ocr/` dans `assets/ocr/` et `MandaLens/DirectML.dll` dans `assets/neural/runtime/`. Exécute ensuite `scripts/package.ps1`.
 
 Le code MandaLens est sous [licence MIT](LICENSE). Les composants et modèles tiers conservent leurs licences respectives. Consultez le dossier `licenses` du portable et les notices du dépôt.
+
+### Mises à jour
+
+La version portable permet de rechercher une version dans les réglages, de télécharger l’archive vérifiée par SHA-256 et de choisir quand l’installer. La recherche automatique au démarrage est facultative. La version Microsoft Store est mise à jour uniquement par le Store.
