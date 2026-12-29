@@ -78,13 +78,20 @@ jobs:
           if ($LASTEXITCODE) { throw 'Unpack verification failed' }
           if ((Get-FileHash verify-store/MandaLens.exe).Hash -ne (Get-FileHash base/MandaLens/MandaLens.exe).Hash) { throw 'Package binary mismatch' }
           $proc=Start-Process -FilePath (Resolve-Path base/MandaLens/MandaLens.exe) -ArgumentList '--version' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput version.txt
-          if ($proc.ExitCode -ne 0 -or (Get-Content version.txt -Raw) -notmatch '0\.17\.16') { throw 'Version verification failed' }
+          if ($proc.ExitCode -ne 0 -or (Get-Content version.txt -Raw) -notmatch '0\.17\.17') { throw 'Version verification failed' }
           Get-ChildItem release-out -File -Filter *.zip | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(),$_.Name } | Set-Content -Encoding utf8NoBOM release-out/SHA256SUMS.txt
           (Get-FileHash release-out/MandaLens-0.17.17.0-x64-store.msix -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding utf8NoBOM release-out/MSIX-SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
           name: mandalens-01717-distribution
           path: release-out/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mandalens-01717-store-only
+          path: |
+            release-out/MandaLens-0.17.17.0-x64-store.msix
+            release-out/MSIX-SHA256.txt
           if-no-files-found: error
   publish:
     needs: build
